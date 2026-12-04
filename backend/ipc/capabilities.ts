@@ -321,6 +321,8 @@ export interface ReadFileInput {
 export interface ResolveProjectFileLinkInput {
   projectId: string;
   href: string;
+  /** Omit to resolve from the project root, as in chat replies. */
+  baseFileIdentity?: string;
 }
 
 export interface ReadBinaryResourceInput {
@@ -1037,6 +1039,7 @@ export interface ChatFgmCapabilities {
   resolveProjectFileLink?(
     input: ResolveProjectFileLinkInput,
   ): Promise<ServiceResult<FileTreeEntry>>;
+  openExternalWebLink?(href: string): Promise<ServiceResult<void>>;
   /** Optional until Step 3 image/resource viewers are connected. */
   readBinaryResource?(
     input: ReadBinaryResourceInput,

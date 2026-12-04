@@ -30,7 +30,7 @@ export function ChatMarkdown({ source, onOpenProjectFile }: ChatMarkdownProps) {
       table.parentNode?.insertBefore(wrapper, table);
       wrapper.appendChild(table);
     });
-    decorateMarkdownDocument(container);
+    decorateMarkdownDocument(container, true);
   }, [rendered.html]);
 
   function handleLinkClick(event: MouseEvent<HTMLDivElement>) {

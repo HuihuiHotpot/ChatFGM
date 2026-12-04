@@ -123,6 +123,7 @@ import type {
   H5ViewState,
   ImageViewState,
   OpenDocument,
+  PreviewAnchor,
   ProjectSession,
   TextViewState,
   TreeClipboard,
@@ -5949,8 +5950,78 @@ export default function App({
     }
   }
 
-  async function handleOpenChatProjectFile(projectId: string, href: string) {
-    const inactiveProjectMessage = '这条回复所属的项目已失效或未打开。';
+  function navigatePreviewAnchor(projectId: string, identity: string, fragment: string) {
+    dispatchData({
+      type: 'session',
+      projectId,
+      action: { type: 'navigate-preview-anchor', identity, anchor: { fragment } },
+    });
+  }
+
+  function handleMarkdownAnchorHandled(
+    projectId: string,
+    identity: string,
+    anchor: PreviewAnchor,
+    found: boolean,
+  ) {
+    dispatchData({
+      type: 'session',
+      projectId,
+      action: { type: 'consume-preview-anchor', identity, anchor },
+    });
+    if (!found) showNotice(`找不到 Markdown 锚点「${anchor.fragment}」。`, 'error');
+  }
+
+  async function handleOpenMarkdownLink(projectId: string, identity: string, href: string | null) {
+    if (!href) {
+      showNotice('不支持此链接类型。', 'error');
+      return;
+    }
+    if (/^https?:/i.test(href)) {
+      const openExternal = capabilities?.openExternalWebLink;
+      if (!openExternal) {
+        showNotice('当前环境无法在浏览器中打开网页链接。', 'error');
+        return;
+      }
+      const result = await safely(() => openExternal(href), '无法在浏览器中打开网页链接。');
+      if (mountedRef.current && result.status !== 'success') {
+        showNotice(resultMessage(result, '无法在浏览器中打开网页链接。'), 'error');
+      }
+      return;
+    }
+    if (/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(href)) {
+      showNotice('不支持此链接类型。', 'error');
+      return;
+    }
+
+    const hash = href.indexOf('#');
+    if (hash === -1) {
+      await handleOpenProjectFileLink(projectId, href, identity);
+      return;
+    }
+    let fragment: string;
+    try {
+      fragment = decodeURIComponent(href.slice(hash + 1));
+    } catch {
+      showNotice('链接锚点包含无效的 URL 编码。', 'error');
+      return;
+    }
+    if (hash === 0) {
+      navigatePreviewAnchor(projectId, identity, fragment);
+    } else {
+      await handleOpenProjectFileLink(projectId, href.slice(0, hash), identity, fragment);
+    }
+  }
+
+  async function handleOpenProjectFileLink(
+    projectId: string,
+    href: string,
+    baseFileIdentity?: string,
+    fragment?: string,
+  ) {
+    const inactiveProjectMessage = baseFileIdentity
+      ? '此文档所属的项目已失效或未打开。'
+      : '这条回复所属的项目已失效或未打开。';
     if (dataRef.current.currentProjectId !== projectId) {
       showNotice(inactiveProjectMessage, 'error');
       return;
@@ -5961,14 +6032,24 @@ export default function App({
       return;
     }
     const result = await safely(
-      () => resolveLink({ projectId, href }),
+      () => resolveLink({ projectId, href, ...(baseFileIdentity ? { baseFileIdentity } : {}) }),
       '无法打开项目文件链接。',
     );
     if (!mountedRef.current) return;
     if (dataRef.current.currentProjectId !== projectId) {
       showNotice(inactiveProjectMessage, 'error');
     } else if (result.status === 'success') {
-      await handleOpenFile(result.value, projectId);
+      const entry = result.value;
+      const kind = viewerKindForFileName(entry.name);
+      if (fragment && kind !== 'markdown' && kind !== 'html') {
+        showNotice('此文件类型不支持锚点。', 'error');
+        return;
+      }
+      await handleOpenFile(entry, projectId);
+      if (fragment && entry.fileIdentity && mountedRef.current
+        && dataRef.current.currentProjectId === projectId) {
+        navigatePreviewAnchor(projectId, entry.fileIdentity, fragment);
+      }
     } else {
       showNotice(resultMessage(result, '无法打开项目文件链接。'), 'error');
     }
@@ -6014,7 +6095,8 @@ export default function App({
     }
 
     const key = documentKey(projectId, identity);
-    if (inFlightReadsRef.current.has(key)) return;
+    const pending = inFlightReadsRef.current.get(key);
+    if (pending) return pending;
     const startEpoch = documentCloseEpochRef.current.get(key) ?? 0;
     // A sync event for a new link target can still be pending in React.
     const linkEntry =
@@ -6919,6 +7001,10 @@ export default function App({
   };
 
   const viewerActions = {
+    markdownLinks: {
+      open: handleOpenMarkdownLink,
+      anchorHandled: handleMarkdownAnchorHandled,
+    },
     onTextViewChange: handleTextViewChange,
     onMarkdownModeChange: handleMarkdownModeChange,
     onPreviewScroll: handlePreviewScroll,
@@ -7031,7 +7117,7 @@ export default function App({
     onChooseToolbox: openToolboxPicker,
     onOpenApprovals: openApprovals,
     onOpenProjectFile: (projectId, href) => {
-      void handleOpenChatProjectFile(projectId, href);
+      void handleOpenProjectFileLink(projectId, href);
     },
     onCopyText: (text) => {
       if (!capabilities) return;

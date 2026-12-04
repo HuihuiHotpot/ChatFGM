@@ -831,7 +831,10 @@ export class ProjectService {
       throw new ProjectServiceError('invalid-file-link', '文件链接路径无效。');
     }
 
-    const absolute = path.resolve(project.path, relativePath);
+    const base = input.baseFileIdentity === undefined
+      ? project.path
+      : path.dirname(this.resolveFileEntry(project.id, input.baseFileIdentity).absolute);
+    const absolute = path.resolve(base, relativePath);
     assertNoLinks(project.path, absolute);
     let stat: ReturnType<typeof lstatSync>;
     try {

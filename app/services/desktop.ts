@@ -68,6 +68,7 @@ export function createDesktopCapabilities(
       bridge.getProjectAvailability(input),
     readFile: (input) => bridge.readFile(input),
     resolveProjectFileLink: (input) => bridge.resolveProjectFileLink(input),
+    openExternalWebLink: (href) => bridge.openExternalWebLink(href),
     readBinaryResource: (input) => bridge.readBinaryResource!(input),
     getHtmlPreviewUrl: (input) => bridge.getHtmlPreviewUrl!(input),
     releaseHtmlPreview: (input) => bridge.releaseHtmlPreview!(input),

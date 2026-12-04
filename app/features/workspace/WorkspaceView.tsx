@@ -11,6 +11,7 @@ import type {
 import { ProjectTree } from '../file-tree/ProjectTree';
 import type { ProjectTreeProps } from '../file-tree/ProjectTree';
 import { WorkspaceTabs } from './WorkspaceTabs';
+import type { MarkdownLinkActions } from '../viewers/MarkdownViewer';
 import type {
   DocumentRenderer,
 } from './WorkspaceTabs';
@@ -51,6 +52,7 @@ export interface WorkspaceTabActions {
 }
 
 export interface WorkspaceViewerActions {
+  markdownLinks: MarkdownLinkActions;
   onTextViewChange: (
     projectId: string,
     identity: string,
@@ -193,6 +195,7 @@ function WorkspacePanel({
         onTextViewChange={viewerActions.onTextViewChange}
         onMarkdownModeChange={viewerActions.onMarkdownModeChange}
         onPreviewScroll={viewerActions.onPreviewScroll}
+        markdownLinks={viewerActions.markdownLinks}
         onImageViewChange={viewerActions.onImageViewChange}
         onCsvViewChange={viewerActions.onCsvViewChange}
         onH5ViewChange={viewerActions.onH5ViewChange}

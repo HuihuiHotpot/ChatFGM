@@ -304,8 +304,15 @@ export function validateDesktopRequest(
     case DESKTOP_IPC_CHANNELS.resolveProjectFileLink: {
       const input = projectIdentity(args[0]);
       text(input, 'href', '文件链接');
+      if (input.baseFileIdentity !== undefined) {
+        text(input, 'baseFileIdentity', '来源文件身份');
+      }
       return;
     }
+
+    case DESKTOP_IPC_CHANNELS.openExternalWebLink:
+      if (typeof args[0] !== 'string') fail('网页链接必须是字符串。');
+      return;
 
     case DESKTOP_IPC_CHANNELS.readBinaryResource: {
       const input = projectIdentity(args[0]);

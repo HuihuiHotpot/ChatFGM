@@ -30,6 +30,7 @@ import type {
 import { FileName } from '../../components/ui/FileName';
 import { DocumentViewer } from '../viewers/DocumentViewer';
 import type { ImageViewerHandle } from '../viewers/ImageViewer';
+import type { MarkdownLinkActions } from '../viewers/MarkdownViewer';
 import './WorkspaceTabs.css';
 
 export interface DocumentRendererProps {
@@ -44,6 +45,7 @@ export type DocumentRenderer = (
 
 export interface WorkspaceTabsProps {
   session: ProjectSession;
+  markdownLinks: MarkdownLinkActions;
   renderDocument?: DocumentRenderer;
   readBinaryResource?: (
     input: ReadBinaryResourceInput,
@@ -238,6 +240,7 @@ export function WorkspaceTabs({
   onTextViewChange,
   onMarkdownModeChange,
   onPreviewScroll,
+  markdownLinks,
   onImageViewChange,
   onCsvViewChange,
   onH5ViewChange,
@@ -676,6 +679,7 @@ export function WorkspaceTabs({
                       projectId={session.project.id}
                       document={document}
                       active={active}
+                      markdownLinks={markdownLinks}
                       readBinaryResource={readBinaryResource}
                       listH5Datasets={listH5Datasets}
                       readH5DatasetRange={readH5DatasetRange}

@@ -3,6 +3,8 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  type KeyboardEvent,
+  type MouseEvent,
 } from 'react';
 import type {
   BinaryResource,
@@ -11,20 +13,29 @@ import type {
 } from '../../services/capabilities';
 import type {
   OpenDocument,
+  PreviewAnchor,
   TextViewState,
 } from '../../state/workspace';
 import { CodeEditor } from './CodeEditor';
 import {
   decorateMarkdownDocument,
+  findMarkdownAnchor,
+  prepareMarkdownAnchors,
   renderMarkdown,
 } from './markdown';
 import { readBinaryResourceOnce } from './binary-resource';
 import './viewers.css';
 
+export interface MarkdownLinkActions {
+  open: (projectId: string, identity: string, href: string | null) => void;
+  anchorHandled: (projectId: string, identity: string, anchor: PreviewAnchor, found: boolean) => void;
+}
+
 export interface MarkdownViewerProps {
   projectId: string;
   document: OpenDocument;
   active: boolean;
+  markdownLinks: MarkdownLinkActions;
   readBinaryResource?: (
     input: ReadBinaryResourceInput,
   ) => Promise<ServiceResult<BinaryResource>>;
@@ -43,6 +54,7 @@ export function MarkdownViewer({
   projectId,
   document,
   active,
+  markdownLinks,
   readBinaryResource,
   onChange,
   onTextViewChange,
@@ -68,6 +80,8 @@ export function MarkdownViewer({
     [document.content],
   );
   const mode = document.markdownView.mode;
+  const { identity, contentLoaded, previewAnchor } = document;
+  const { anchorHandled } = markdownLinks;
 
   function showImageError(image: HTMLImageElement, message: string) {
     if (!image.isConnected) return;
@@ -233,6 +247,7 @@ export function MarkdownViewer({
     // Replace the old image nodes before revoking their URLs.
     article.innerHTML = rendered.html;
     decorateMarkdownDocument(article);
+    prepareMarkdownAnchors(article);
     // A replaced markdown file may reference updated local resources; old
     // in-flight or cached image reads must not survive the new version.
     if (locationChanged || revisionChanged) invalidateLocalImages();
@@ -252,6 +267,21 @@ export function MarkdownViewer({
     }
     lastActivePreviewRef.current = visible;
   }, [active, mode, document.markdownView.previewScrollTop]);
+
+  useLayoutEffect(() => {
+    const article = articleRef.current;
+    const preview = previewRef.current;
+    if (!active || mode !== 'preview' || !contentLoaded || !previewAnchor || !article || !preview) return;
+
+    const { fragment } = previewAnchor;
+    const target = fragment ? findMarkdownAnchor(article, fragment) : undefined;
+    if (target) {
+      preview.scrollTop += target.getBoundingClientRect().top - preview.getBoundingClientRect().top;
+    } else if (!fragment) {
+      preview.scrollTop = 0;
+    }
+    anchorHandled(projectId, identity, previewAnchor, !fragment || Boolean(target));
+  }, [active, mode, contentLoaded, previewAnchor, projectId, identity, anchorHandled]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -283,6 +313,23 @@ export function MarkdownViewer({
     });
   }
 
+  function handleLinkClick(event: MouseEvent<HTMLElement>) {
+    if (event.button !== 0 && event.button !== 1) return;
+    const target = event.target instanceof Element
+      ? event.target.closest('a[href], a[role="link"]')
+      : null;
+    if (!target) return;
+    event.preventDefault();
+    markdownLinks.open(projectId, identity, target.getAttribute('href'));
+  }
+
+  function handleLinkKeyDown(event: KeyboardEvent<HTMLElement>) {
+    if (event.key !== 'Enter' || !(event.target instanceof Element)
+      || !event.target.matches('a[role="link"]:not([href])')) return;
+    event.preventDefault();
+    markdownLinks.open(projectId, identity, null);
+  }
+
   return (
     <div className="markdown-viewer">
       <div
@@ -307,6 +354,9 @@ export function MarkdownViewer({
           ref={articleRef}
           className="md-doc"
           data-markdown-preview="true"
+          onClick={handleLinkClick}
+          onAuxClick={handleLinkClick}
+          onKeyDown={handleLinkKeyDown}
         />
       </div>
     </div>

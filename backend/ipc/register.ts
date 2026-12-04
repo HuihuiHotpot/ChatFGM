@@ -1,4 +1,4 @@
-import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
+import { ipcMain, shell, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
 import type { ResolveProjectFileLinkInput, ServiceResult } from '../ipc/capabilities';
 import { ProjectServiceError, type ProjectService } from '../projects/service';
 import type { ProjectResourceService } from '../projects/resources';
@@ -337,6 +337,16 @@ export function registerDesktopIpc(options: DesktopIpcOptions): () => void {
     const synced = projectService.resolveProjectFileLink(request);
     if (synced) return synced;
     throw new ProjectServiceError('entry-not-found', '链接目标未能加入项目文件树。');
+  });
+  register(DESKTOP_IPC_CHANNELS.openExternalWebLink, 1, async ([input]) => {
+    const href = input as string;
+    if (!/^https?:\/\/[^/]/i.test(href) || /[\s\\\p{Cc}]/u.test(href) || !URL.canParse(href)) {
+      throw new ProjectServiceError(
+        'invalid-web-link',
+        '网页链接必须是有效的 HTTP 或 HTTPS URL。',
+      );
+    }
+    await shell.openExternal(href);
   });
   register(DESKTOP_IPC_CHANNELS.readBinaryResource, 1, ([input]) =>
     resourceService.readBinaryResource(input as never),

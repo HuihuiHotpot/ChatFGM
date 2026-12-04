@@ -87,6 +87,10 @@ export function createHtmlViewState(): HtmlViewState {
 
 export type TextNewline = '\n' | '\r\n' | '\r';
 
+export interface PreviewAnchor {
+  fragment: string;
+}
+
 export interface OpenDocument {
   identity: string;
   instanceId: string;
@@ -112,6 +116,7 @@ export interface OpenDocument {
   csvView: CsvViewState;
   h5View: H5ViewState;
   htmlView: HtmlViewState;
+  previewAnchor?: PreviewAnchor;
 }
 
 export interface TreeClipboard {
@@ -137,6 +142,8 @@ export type SessionAction =
   | { type: 'set-paste-pending'; pending: boolean }
   | { type: 'open-document'; document: OpenDocument }
   | { type: 'activate-document'; identity: string }
+  | { type: 'navigate-preview-anchor'; identity: string; anchor: PreviewAnchor }
+  | { type: 'consume-preview-anchor'; identity: string; anchor: PreviewAnchor }
   | {
       type: 'update-document-content';
       identity: string;
@@ -565,6 +572,7 @@ function applyTreeResult(
         path: file.path,
         viewerKind: nextKind,
         missing: false,
+        previewAnchor: document.viewerKind === nextKind ? document.previewAnchor : undefined,
         htmlView:
           document.viewerKind === 'html' && nextKind !== 'html'
             ? createHtmlViewState()
@@ -662,6 +670,7 @@ export function refreshProjectSession(
         path: file.path,
         viewerKind: nextKind,
         missing: false,
+        previewAnchor: document.viewerKind === nextKind ? document.previewAnchor : undefined,
         htmlView:
           document.viewerKind === 'html' && nextKind !== 'html'
             ? createHtmlViewState()
@@ -749,6 +758,32 @@ export function sessionReducer(
       )
         ? { ...session, activeIdentity: action.identity }
         : session;
+
+    case 'navigate-preview-anchor': {
+      const target = session.tabs.find((document) => document.identity === action.identity);
+      if (!target || (target.viewerKind !== 'markdown' && target.viewerKind !== 'html')) return session;
+      return {
+        ...session,
+        activeIdentity: target.identity,
+        tabs: session.tabs.map((document) => document === target ? {
+          ...document,
+          previewAnchor: action.anchor,
+          markdownView: document.viewerKind === 'markdown'
+            ? { ...document.markdownView, mode: 'preview' }
+            : document.markdownView,
+        } : document),
+      };
+    }
+
+    case 'consume-preview-anchor':
+      return {
+        ...session,
+        tabs: session.tabs.map((document) => (
+          document.identity === action.identity && document.previewAnchor === action.anchor
+            ? { ...document, previewAnchor: undefined }
+            : document
+        )),
+      };
 
     case 'update-document-content': {
       const tabs = session.tabs.map((document) => {

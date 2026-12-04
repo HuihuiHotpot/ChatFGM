@@ -100,6 +100,9 @@ async function readFile(input: Parameters<DesktopBridge['readFile']>[0]) {
 const resolveProjectFileLink: DesktopBridge['resolveProjectFileLink'] = (input) =>
   invoke(DESKTOP_IPC_CHANNELS.resolveProjectFileLink, input);
 
+const openExternalWebLink: DesktopBridge['openExternalWebLink'] = (href) =>
+  invoke(DESKTOP_IPC_CHANNELS.openExternalWebLink, href);
+
 async function readBinaryResource(
   input: Parameters<
     NonNullable<DesktopBridge['readBinaryResource']>
@@ -545,6 +548,7 @@ const bridge = Object.freeze({
   getProjectAvailability,
   readFile,
   resolveProjectFileLink,
+  openExternalWebLink,
   readBinaryResource,
   getHtmlPreviewUrl,
   releaseHtmlPreview,

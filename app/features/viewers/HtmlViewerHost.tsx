@@ -1,5 +1,5 @@
-import { useLayoutEffect, useState } from 'react';
-import type { ProjectSession } from '../../state/workspace';
+import { useLayoutEffect, useRef, useState } from 'react';
+import type { PreviewAnchor, ProjectSession } from '../../state/workspace';
 import './viewers.css';
 
 export interface HtmlViewerHostProps {
@@ -12,6 +12,7 @@ interface HtmlFrameEntry {
   projectId: string;
   title: string;
   url: string;
+  anchor?: PreviewAnchor;
   previewRevision: number;
   active: boolean;
 }
@@ -21,6 +22,32 @@ interface FrameRect {
   top: number;
   width: number;
   height: number;
+}
+
+function HtmlPreviewFrame({ url, anchor, title }: Pick<HtmlFrameEntry, 'url' | 'anchor' | 'title'>) {
+  const frameRef = useRef<HTMLIFrameElement>(null);
+  const src = anchor?.fragment ? `${url}#${encodeURIComponent(anchor.fragment)}` : url;
+  const previous = useRef({ src, anchor });
+
+  useLayoutEffect(() => {
+    // React sets changed URLs. Clicking the same anchor again also needs to
+    // navigate if the user has scrolled elsewhere in the report.
+    if (anchor && previous.current.anchor !== anchor && previous.current.src === src) {
+      frameRef.current?.setAttribute('src', src);
+    }
+    previous.current = { src, anchor };
+  }, [src, anchor]);
+
+  return (
+    <iframe
+      ref={frameRef}
+      className="html-frame"
+      title={title}
+      src={src}
+      sandbox="allow-scripts allow-forms"
+      referrerPolicy="no-referrer"
+    />
+  );
 }
 
 export function HtmlViewerHost({
@@ -43,6 +70,7 @@ export function HtmlViewerHost({
         projectId,
         title: document.name,
         url: document.htmlView.previewUrl,
+        anchor: document.previewAnchor,
         previewRevision: document.htmlView.previewRevision,
         active:
           projectId === currentProjectId &&
@@ -126,13 +154,7 @@ export function HtmlViewerHost({
           hidden={!frame.active}
           data-project-id={frame.projectId}
         >
-          <iframe
-            className="html-frame"
-            title={frame.title}
-            src={frame.url}
-            sandbox="allow-scripts allow-forms"
-            referrerPolicy="no-referrer"
-          />
+          <HtmlPreviewFrame url={frame.url} anchor={frame.anchor} title={frame.title} />
         </div>
       ))}
     </div>

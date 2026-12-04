@@ -21,12 +21,13 @@ import { H5Viewer } from './H5Viewer';
 import { HtmlViewer } from './HtmlViewer';
 import { ImageViewer } from './ImageViewer';
 import type { ImageViewerHandle } from './ImageViewer';
-import { MarkdownViewer } from './MarkdownViewer';
+import { MarkdownViewer, type MarkdownLinkActions } from './MarkdownViewer';
 
 export interface DocumentViewerProps {
   projectId: string;
   document: OpenDocument;
   active: boolean;
+  markdownLinks: MarkdownLinkActions;
   readBinaryResource?: (
     input: ReadBinaryResourceInput,
   ) => Promise<ServiceResult<BinaryResource>>;
@@ -54,6 +55,7 @@ export function DocumentViewer({
   projectId,
   document,
   active,
+  markdownLinks,
   readBinaryResource,
   listH5Datasets,
   readH5DatasetRange,
@@ -123,6 +125,7 @@ export function DocumentViewer({
         projectId={projectId}
         document={document}
         active={active}
+        markdownLinks={markdownLinks}
         readBinaryResource={readBinaryResource}
         onChange={onChange}
         onTextViewChange={onTextViewChange}

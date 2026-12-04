@@ -59,6 +59,7 @@ export const DESKTOP_IPC_CHANNELS = {
   getProjectAvailability: 'chatfgm:desktop:get-project-availability',
   readFile: 'chatfgm:desktop:read-file',
   resolveProjectFileLink: 'chatfgm:desktop:resolve-project-file-link',
+  openExternalWebLink: 'chatfgm:desktop:open-external-web-link',
   readBinaryResource: 'chatfgm:desktop:read-binary-resource',
   getHtmlPreviewUrl: 'chatfgm:desktop:get-html-preview-url',
   releaseHtmlPreview: 'chatfgm:desktop:release-html-preview',
@@ -168,6 +169,7 @@ type DesktopProjectCapabilities = Pick<
  */
 export interface DesktopBridge extends DesktopProjectCapabilities {
   resolveProjectFileLink: NonNullable<ChatFgmCapabilities['resolveProjectFileLink']>;
+  openExternalWebLink: NonNullable<ChatFgmCapabilities['openExternalWebLink']>;
   getStartupInfo(): Promise<ServiceResult<DesktopStartupInfo>>;
   loadWorkspaceLayout(): Promise<ServiceResult<WorkspaceLayoutRecord>>;
   saveWorkspaceLayout(
