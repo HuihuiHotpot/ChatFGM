@@ -475,12 +475,16 @@ export function buildDeepSeekConfig(input: {
     `model_catalog_json = ${tomlString(input.catalogPath)}`,
     ...(effort ? [`model_reasoning_effort = ${tomlString(effort)}`] : []),
     '',
+    '[features]',
+    'standalone_web_search = true',
+    '',
     '[model_providers.deepseek]',
     'name = "DeepSeek"',
     `base_url = ${tomlString('https://api.deepseek.com/')}`,
     'wire_api = "responses"',
     'env_key = "CHATFGM_DEEPSEEK_API_KEY"',
     'requires_openai_auth = false',
+    'supports_standalone_web_search = true',
     '',
   ].join('\n');
 }
