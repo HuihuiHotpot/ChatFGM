@@ -27,3 +27,5 @@ npm run run:desktop
 ```
 
 以上步骤用于启动工作台、管理项目和查看文件。使用 Agent 对话时，还需配置 Codex CLI 和模型服务；执行计算时，需配置对应工具箱使用的 Python 环境和求解器。详见[工具箱说明](docs/toolboxes.md)。
+
+使用 DeepSeek Alpha Search（独立网页搜索）时，Codex CLI 最低版本为 `0.164.0`。
