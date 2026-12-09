@@ -288,7 +288,7 @@ export interface ChatMessageViewProps {
   showRunStatus?: boolean;
   onToggleRun: () => void;
   onCopy: (text: string) => void;
-  onOpenProjectFile: (href: string) => void;
+  onOpenLink: (href: string) => void;
 }
 
 export function ChatMessageView({
@@ -300,7 +300,7 @@ export function ChatMessageView({
   showRunStatus = true,
   onToggleRun,
   onCopy,
-  onOpenProjectFile,
+  onOpenLink,
 }: ChatMessageViewProps) {
   if (message.role === 'user') {
     return (
@@ -355,7 +355,7 @@ export function ChatMessageView({
         message.format === 'markdown' ? (
           <ChatMarkdown
             source={message.text}
-            onOpenProjectFile={onOpenProjectFile}
+            onOpenLink={onOpenLink}
           />
         ) : (
           <div className="msg-text msg-text--agent">{message.text}</div>

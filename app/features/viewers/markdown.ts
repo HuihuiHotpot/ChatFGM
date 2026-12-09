@@ -13,7 +13,8 @@ interface MathToken extends Tokens.Generic, MathExpression {
 }
 
 const DISPLAY_MATH = /^(?:\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\])/;
-const INLINE_MATH = /^\$(?!\s)([^\n$]*?[^\s$])\$(?!\d)/;
+const INLINE_MATH = /^(?:\$(?!\s)([^\n$]*?[^\s$])\$(?!\d)|\\\(((?:\\(?![()])[^\r\n]|[^\\\r\n])+?)\\\))/;
+const MATH_START = /\$|\\(?:\[|\()/;
 const TABLE_CELL_SEPARATOR = /(?<=(?:^|[^\\])(?:\\\\)*)\|/;
 
 function tokenizeMath(source: string): MathToken | undefined {
@@ -28,7 +29,7 @@ function tokenizeMath(source: string): MathToken | undefined {
   }
   const inline = INLINE_MATH.exec(source);
   if (inline) {
-    return { type: 'chatfgmMath', raw: inline[0], tex: inline[1], display: false };
+    return { type: 'chatfgmMath', raw: inline[0], tex: inline[1] ?? inline[2], display: false };
   }
 }
 
@@ -68,7 +69,7 @@ function tokenizeInlineMath(lexer: Lexer, source: string): MathToken | undefined
 }
 
 function closesAtNextCellFormula(lexer: Lexer, source: string, formula: MathToken): boolean {
-  if (formula.display) return false;
+  if (formula.display || !formula.raw.startsWith('$')) return false;
   const pieces = formula.tex.split(TABLE_CELL_SEPARATOR);
   if (pieces.length !== 2 || !pieces[0] || pieces[1] !== '') return false;
 
@@ -106,7 +107,7 @@ function protectTableRowPipes(row: string, lexer: Lexer, marker: string): string
   // Honor complete formulas within cells first. An unmatched dollar in a
   // previous cell must not use the next cell's opening dollar as its closer.
   const preliminary = row.split(TABLE_CELL_SEPARATOR).map((cell) => {
-    if (!/\$|\\\[/.test(cell)) return cell;
+    if (!MATH_START.test(cell)) return cell;
     lexer.state.inRawBlock = false;
     lexer.state.inLink = false;
     const protectedCell = mapInlineMath(lexer.inlineTokens(cell), (raw) => {
@@ -124,7 +125,7 @@ function protectTableRowPipes(row: string, lexer: Lexer, marker: string): string
 
 function tokenizeMathTable(tokenizer: Tokenizer, source: string, marker: string): Tokens.Table | false | undefined {
   const tableSource = tokenizer.rules.block.table.exec(source)?.[0];
-  if (!tableSource || !/\$|\\\[/.test(tableSource)) return false;
+  if (!tableSource || !MATH_START.test(tableSource)) return false;
 
   const rowTokenizer = new Tokenizer();
   // Before GFM splits cells, a bare URL could otherwise swallow the next cell.
@@ -148,7 +149,7 @@ function tokenizeMathTable(tokenizer: Tokenizer, source: string, marker: string)
 
   const protectedSource = tableSource.split('\n').map((row, index) => {
     // The alignment row has no inline content.
-    if (index === 1 || !row.includes('|') || !/\$|\\\[/.test(row)) return row;
+    if (index === 1 || !row.includes('|') || !MATH_START.test(row)) return row;
     return protectTableRowPipes(row, rowLexer, marker);
   }).join('\n');
   if (protectedSource === tableSource) return false;
@@ -256,7 +257,7 @@ export function renderMarkdown(source: string): RenderMarkdownResult {
         name: 'chatfgmMath',
         level: 'inline',
         start(src) {
-          return src.search(/\$|\\\[/);
+          return src.search(MATH_START);
         },
         tokenizer(src) {
           return tokenizeInlineMath(this.lexer, src);
