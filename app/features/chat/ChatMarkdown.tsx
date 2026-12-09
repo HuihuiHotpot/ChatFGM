@@ -7,14 +7,14 @@ import {
 
 export interface ChatMarkdownProps {
   source: string;
-  onOpenProjectFile: (href: string) => void;
+  onOpenLink: (href: string) => void;
 }
 
 /**
  * Chat messages use the same sanitized Markdown pipeline as the Markdown
  * viewer. The extra wrapping keeps wide tables and code inside the chat log.
  */
-export function ChatMarkdown({ source, onOpenProjectFile }: ChatMarkdownProps) {
+export function ChatMarkdown({ source, onOpenLink }: ChatMarkdownProps) {
   const ref = useRef<HTMLDivElement>(null);
   const rendered = useMemo(() => renderMarkdown(source), [source]);
 
@@ -39,10 +39,12 @@ export function ChatMarkdown({ source, onOpenProjectFile }: ChatMarkdownProps) {
       ? event.target.closest('a[href]')
       : null;
     const href = link?.getAttribute('href')?.trim();
-    if (!href || /^(?:[a-z][a-z\d+.-]*:|\/\/|[#?])/i.test(href)) return;
+    if (!href) return;
+    const webLink = /^https?:/i.test(href);
+    if (!webLink && /^(?:[a-z][a-z\d+.-]*:|\/\/|[#?])/i.test(href)) return;
 
     event.preventDefault();
-    onOpenProjectFile(href);
+    onOpenLink(href);
   }
 
   if (!source) return null;

@@ -5972,21 +5972,25 @@ export default function App({
     if (!found) showNotice(`找不到 Markdown 锚点「${anchor.fragment}」。`, 'error');
   }
 
+  async function handleOpenExternalWebLink(href: string) {
+    const openExternal = capabilities?.openExternalWebLink;
+    if (!openExternal) {
+      showNotice('当前环境无法在浏览器中打开网页链接。', 'error');
+      return;
+    }
+    const result = await safely(() => openExternal(href), '无法在浏览器中打开网页链接。');
+    if (mountedRef.current && result.status !== 'success') {
+      showNotice(resultMessage(result, '无法在浏览器中打开网页链接。'), 'error');
+    }
+  }
+
   async function handleOpenMarkdownLink(projectId: string, identity: string, href: string | null) {
     if (!href) {
       showNotice('不支持此链接类型。', 'error');
       return;
     }
     if (/^https?:/i.test(href)) {
-      const openExternal = capabilities?.openExternalWebLink;
-      if (!openExternal) {
-        showNotice('当前环境无法在浏览器中打开网页链接。', 'error');
-        return;
-      }
-      const result = await safely(() => openExternal(href), '无法在浏览器中打开网页链接。');
-      if (mountedRef.current && result.status !== 'success') {
-        showNotice(resultMessage(result, '无法在浏览器中打开网页链接。'), 'error');
-      }
+      await handleOpenExternalWebLink(href);
       return;
     }
     if (/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(href)) {
@@ -7116,8 +7120,12 @@ export default function App({
     },
     onChooseToolbox: openToolboxPicker,
     onOpenApprovals: openApprovals,
-    onOpenProjectFile: (projectId, href) => {
-      void handleOpenProjectFileLink(projectId, href);
+    onOpenLink: (projectId, href) => {
+      if (/^https?:/i.test(href)) {
+        void handleOpenExternalWebLink(href);
+      } else {
+        void handleOpenProjectFileLink(projectId, href);
+      }
     },
     onCopyText: (text) => {
       if (!capabilities) return;

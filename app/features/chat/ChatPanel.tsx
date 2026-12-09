@@ -59,7 +59,7 @@ export interface ChatPanelProps {
   onChooseToolbox: () => void;
   onOpenApprovals: () => void;
   onCopyText: (text: string) => void;
-  onOpenProjectFile: (projectId: string, href: string) => void;
+  onOpenLink: (projectId: string, href: string) => void;
 }
 
 function formatConversationTime(timestamp: number): string {
@@ -163,7 +163,7 @@ export function ChatPanel({
   onChooseToolbox,
   onOpenApprovals,
   onCopyText,
-  onOpenProjectFile,
+  onOpenLink,
 }: ChatPanelProps) {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
@@ -575,8 +575,8 @@ export function ChatPanel({
                     key={message.id}
                     message={message}
                     run={run}
-                    onOpenProjectFile={(href) =>
-                      onOpenProjectFile(conversation.summary.projectId, href)
+                    onOpenLink={(href) =>
+                      onOpenLink(conversation.summary.projectId, href)
                     }
                     expanded={
                       !!run &&
