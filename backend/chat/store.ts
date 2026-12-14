@@ -50,6 +50,7 @@ export interface ChatConversationRecord {
   serviceName: string | null;
   threadId: string | null;
   accountIdentityHash: string | null;
+  welcomeText: string | null;
   title: string;
   settings: ChatConversationSettings;
   draft: string;
@@ -176,6 +177,7 @@ interface ConversationRow {
   service_name: string | null;
   thread_id: string | null;
   account_identity_hash: string | null;
+  welcome_text: string | null;
   title: string;
   model_id: string;
   model_label: string | null;
@@ -347,6 +349,7 @@ function conversationFromRow(row: ConversationRow): ChatConversationRecord {
     serviceName: row.service_name,
     threadId: row.thread_id,
     accountIdentityHash: row.account_identity_hash,
+    welcomeText: row.welcome_text,
     title: row.title,
     settings: parseSettings(
       row.model_id,
@@ -754,6 +757,7 @@ export class ChatStore {
     serviceName?: string;
     settings: ChatConversationSettings;
     title?: string;
+    welcomeText?: string | null;
   }): ChatConversationRecord {
     const id = randomUUID();
     const now = nowIso();
@@ -766,9 +770,9 @@ export class ChatStore {
              account_identity_hash, title, model_id, model_label, effort_id,
              effort_label, permission_id, permission_label, draft,
              references_json, ui_json, summary_revision, state_revision,
-             history_status, history_error, created_at, updated_at
+             history_status, history_error, created_at, updated_at, welcome_text
            ) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, '',
-             '[]', ?, 0, 0, 'unverified', NULL, ?, ?)`,
+             '[]', ?, 0, 0, 'unverified', NULL, ?, ?, ?)`,
         )
         .run(
           id,
@@ -784,11 +788,12 @@ export class ChatStore {
           input.settings.permissionLabel ?? null,
           JSON.stringify({
             scrollTop: 0,
-            followLatest: true,
+            followLatest: !input.welcomeText,
             expandedRunIds: [],
           } satisfies ChatConversationUiState),
           now,
           now,
+          input.welcomeText ?? null,
         );
     } catch (error) {
       throw new ChatStoreError(
@@ -1855,6 +1860,18 @@ export class ChatStore {
       })();
     return {
       ...summaryFromRecord(record, messages, runs),
+      ...(record.welcomeText ? {
+        welcomeMessage: {
+          id: `welcome:${record.id}`,
+          conversationId: record.id,
+          role: 'assistant',
+          format: 'markdown',
+          text: record.welcomeText,
+          order: 0,
+          createdAt: Date.parse(record.createdAt),
+          revision: 0,
+        } satisfies ChatMessage,
+      } : {}),
       settings: { ...record.settings },
       stateRevision: record.stateRevision,
       draft: record.draft,
