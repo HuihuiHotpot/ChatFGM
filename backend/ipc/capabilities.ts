@@ -798,6 +798,8 @@ export type ChatHistoryStatus = 'ready' | 'unverified' | 'error';
 
 export interface ChatConversationSnapshot
   extends ChatConversationSummary {
+  /** Local, immutable assistant introduction, separate from provider history. */
+  welcomeMessage?: ChatMessage;
   settings: ChatConversationSettings;
   /** Version of the user-owned draft/references/settings/ui state. */
   stateRevision?: number;

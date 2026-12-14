@@ -23,6 +23,7 @@ export interface ToolboxDefinition {
   standardCasePath: string;
   /** Null when the toolbox has no AGENTS.md. */
   agentsPath: string | null;
+  welcomePath: string | null;
   toolsPath: string;
   skills: readonly ToolboxSkill[];
   /** Non-fatal resource findings for this toolbox. */
@@ -32,12 +33,13 @@ export interface ToolboxDefinition {
 }
 
 /**
- * A successfully loaded toolbox. AGENTS.md is read once here so ordinary chat
- * turns reuse the same in-process content instead of touching the disk again.
+ * Toolbox documents are read once per process cache entry.
  */
 export interface LoadedToolbox extends ToolboxDefinition {
   /** AGENTS.md content captured at load time; null when the toolbox has none. */
   agentsText: string | null;
+  /** Only new conversations use this value. Existing ones own their snapshot. */
+  welcomeText: string | null;
 }
 
 export interface ToolboxIssue {
@@ -62,7 +64,7 @@ export class ToolboxError extends Error {
   }
 }
 
-const MAX_AGENTS_BYTES = 256 * 1024;
+const MAX_DOCUMENT_BYTES = 256 * 1024;
 const MAX_SKILL_FILE_BYTES = 128 * 1024;
 
 export function resolveToolboxRoot(appPath: string): string {
@@ -76,11 +78,12 @@ function isLink(stat: Stats): boolean {
 function readRegularFile(
   filePath: string,
   maxBytes: number,
+  decoder?: TextDecoder,
 ): string | null {
   try {
     const stat = lstatSync(filePath);
     if (!stat.isFile() || isLink(stat) || stat.size > maxBytes) return null;
-    return readFileSync(filePath, 'utf8');
+    return decoder ? decoder.decode(readFileSync(filePath)) : readFileSync(filePath, 'utf8');
   } catch {
     return null;
   }
@@ -179,6 +182,29 @@ function scanSkills(
   return skills;
 }
 
+function optionalDocumentPath(
+  directory: string,
+  name: 'AGENTS.md' | 'WELCOME.md',
+  issues: string[],
+): string | null {
+  const file = path.join(directory, name);
+  try {
+    const stat = lstatSync(file);
+    if (!stat.isFile() || isLink(stat)) {
+      issues.push(`${name} 不是普通文件，已忽略。`);
+    } else if (stat.size > MAX_DOCUMENT_BYTES) {
+      issues.push(`${name} 超过 256 KiB，未加载。`);
+    } else {
+      return file;
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      issues.push(`${name} 无法读取，已忽略。`);
+    }
+  }
+  return null;
+}
+
 function readToolbox(directory: string, name: string): ToolboxDefinition {
   const issues: string[] = [];
   let fatal: string | undefined;
@@ -193,22 +219,8 @@ function readToolbox(directory: string, name: string): ToolboxDefinition {
     fatal = `工具箱「${name}」缺少可用的 standardCase 目录。`;
   }
 
-  const agentsPath = path.join(directory, 'AGENTS.md');
-  let agents: string | null = null;
-  try {
-    const stat = lstatSync(agentsPath);
-    if (stat.isFile() && !isLink(stat)) {
-      if (stat.size > MAX_AGENTS_BYTES) {
-        issues.push('AGENTS.md 超过 256 KiB，未加载。');
-      } else {
-        agents = agentsPath;
-      }
-    } else {
-      issues.push('AGENTS.md 不是普通文件，已忽略。');
-    }
-  } catch {
-    // AGENTS.md is optional.
-  }
+  const agentsPath = optionalDocumentPath(directory, 'AGENTS.md', issues);
+  const welcomePath = optionalDocumentPath(directory, 'WELCOME.md', issues);
 
   const toolsPath = path.join(directory, 'tools');
   try {
@@ -225,7 +237,8 @@ function readToolbox(directory: string, name: string): ToolboxDefinition {
     name,
     directory,
     standardCasePath,
-    agentsPath: agents,
+    agentsPath,
+    welcomePath,
     toolsPath,
     skills,
     issues,
@@ -409,5 +422,23 @@ export function readToolboxAgents(
   toolbox: ToolboxDefinition,
 ): string | null {
   if (!toolbox.agentsPath) return null;
-  return readRegularFile(toolbox.agentsPath, MAX_AGENTS_BYTES);
+  return readRegularFile(toolbox.agentsPath, MAX_DOCUMENT_BYTES);
+}
+
+export function readToolboxWelcome(
+  toolbox: ToolboxDefinition,
+  issues: string[],
+): string | null {
+  if (!toolbox.welcomePath) return null;
+  const text = readRegularFile(
+    toolbox.welcomePath,
+    MAX_DOCUMENT_BYTES,
+    new TextDecoder('utf-8', { fatal: true }),
+  );
+  if (text === null || text.includes('\0')) {
+    issues.push('WELCOME.md 无法作为 UTF-8 文本读取，已忽略。');
+    return null;
+  }
+  // Preserve indentation, trailing spaces and line breaks in Markdown.
+  return text.trim() ? text : null;
 }

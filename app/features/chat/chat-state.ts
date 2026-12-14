@@ -30,6 +30,7 @@ export interface ChatConversationState {
   /** Version of the user-owned draft/references/settings/ui state. */
   stateRevision: number;
   historyWarning: string;
+  welcomeMessage?: ChatMessage;
   messages: ChatMessage[];
   runs: Record<string, ChatRun>;
   draft: string;
@@ -664,6 +665,7 @@ function mergeSnapshot(
       snapshot.stateRevision ?? 0,
     ),
     historyWarning: snapshot.historyWarning ?? '',
+    welcomeMessage: snapshot.welcomeMessage,
     messages,
     runs,
     draft,

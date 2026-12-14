@@ -294,7 +294,7 @@ export class ProjectService {
     this.logger = options.logger;
     this.getMainWindow = options.getMainWindow;
     this.toolboxCatalog =
-      options.toolboxCatalog ?? new ToolboxCatalog(options.appPath);
+      options.toolboxCatalog ?? new ToolboxCatalog(options.appPath, { logger: this.logger });
   }
 
   async listToolboxes(): Promise<ToolboxOption[]> {

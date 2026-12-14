@@ -415,6 +415,14 @@ export const MIGRATIONS: readonly Migration[] = [
       `);
     },
   },
+  {
+    version: 11,
+    name: 'chat-conversation-welcome',
+    up(database) {
+      // Existing conversations never displayed a welcome. Leave them NULL.
+      database.exec('ALTER TABLE chat_conversations ADD COLUMN welcome_text TEXT');
+    },
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS.reduce(

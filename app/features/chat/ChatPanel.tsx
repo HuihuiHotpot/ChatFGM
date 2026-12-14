@@ -191,6 +191,9 @@ export function ChatPanel({
     ? `${projectId}:${conversation.summary.id}`
     : '';
   const title = conversation?.summary.title ?? '新对话';
+  const displayedMessages = conversation?.welcomeMessage
+    ? [conversation.welcomeMessage, ...conversation.messages]
+    : conversation?.messages ?? [];
   const pendingRunApprovals = pendingApprovals.filter(
     (approval) => approval.status === 'pending',
   );
@@ -234,13 +237,14 @@ export function ChatPanel({
     setHistoryOpen(false);
   }, [conversation?.summary.id]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     return () => {
       if (scrollFrameRef.current) {
         window.cancelAnimationFrame(scrollFrameRef.current);
+        scrollFrameRef.current = 0;
       }
     };
-  }, []);
+  }, [conversationKey]);
 
   function scrollToLatest(behavior: ScrollBehavior = 'auto') {
     const log = scrollRef.current;
@@ -328,7 +332,7 @@ export function ChatPanel({
 
   function handleScroll() {
     const log = scrollRef.current;
-    if (!log || !conversation) return;
+    if (!log || conversation?.loadStatus !== 'ready') return;
     const bottom =
       log.scrollHeight - log.scrollTop - log.clientHeight <= 24;
     if (bottom !== atBottom) setAtBottom(bottom);
@@ -338,7 +342,7 @@ export function ChatPanel({
       scrollFrameRef.current = 0;
       uiChangeRef.current({
         scrollTop: log.scrollTop,
-        followLatest: bottom,
+        followLatest: followLatestRef.current,
       });
     });
   }
@@ -566,7 +570,7 @@ export function ChatPanel({
                   {conversation.historyWarning}
                 </p>
               ) : null}
-              {conversation.messages.map((message) => {
+              {displayedMessages.map((message) => {
                 const run = message.runId
                   ? conversation.runs[message.runId] ?? null
                   : null;

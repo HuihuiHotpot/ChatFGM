@@ -1,6 +1,8 @@
+import type { Logger } from '../platform/log';
 import {
   loadToolboxDefinition,
   readToolboxAgents,
+  readToolboxWelcome,
   ToolboxError,
   type LoadedToolbox,
   type ToolboxDefinition,
@@ -14,6 +16,7 @@ export type ToolboxDefinitionReader = (
 export interface ToolboxCatalogOptions {
   /** Read seam; production reads the named toolbox from disk. */
   read?: ToolboxDefinitionReader;
+  logger?: Logger;
 }
 
 /**
@@ -21,19 +24,19 @@ export interface ToolboxCatalogOptions {
  *
  * A toolbox is read from disk at most once per application run. Projects and
  * conversations that bind the same toolbox folder share the cached directory,
- * AGENTS.md text, skill metadata and tools path. Failures are never cached:
- * the next attempt reports the current on-disk problem again instead of
- * leaving a partial identity. Resource changes are intentionally picked up
- * only after the application restarts.
+ * AGENTS.md and WELCOME.md text, skill metadata and tools path. Fatal failures
+ * are never cached. Resource changes are picked up after application restart.
  */
 export class ToolboxCatalog {
   private readonly appPath: string;
   private readonly read: ToolboxDefinitionReader;
+  private readonly logger?: Logger;
   private readonly loaded = new Map<string, LoadedToolbox>();
 
   constructor(appPath: string, options: ToolboxCatalogOptions = {}) {
     this.appPath = appPath;
     this.read = options.read ?? loadToolboxDefinition;
+    this.logger = options.logger;
   }
 
   /** Number of distinct toolboxes held by this process cache. */
@@ -68,12 +71,16 @@ export class ToolboxCatalog {
       return existing;
     }
 
-    // AGENTS.md is read before the cache entry is created, so a failed read
-    // cannot leave a half-loaded toolbox behind. A missing AGENTS.md is a
-    // supported state and is cached as null.
+    const issues = [...definition.issues];
+    const welcomeText = readToolboxWelcome(definition, issues);
+    for (const message of issues) {
+      this.logger?.warn('toolbox-resource-issue', { toolbox: definition.name, message });
+    }
     const loaded: LoadedToolbox = Object.freeze({
       ...definition,
+      issues,
       agentsText: readToolboxAgents(definition),
+      welcomeText,
     });
     this.remember(definition.name, loaded);
     this.remember(name, loaded);

@@ -40,7 +40,7 @@ node test/backend/run-step7-real-codex.mjs
 - Codex 认证仍由 Codex 管理；ChatGPT 使用 `codex/auth`，API 服务使用稳定的 `codex/services/<serviceId>`。设置保存、模型准备和聊天服务 home 分离，不因 `prepareModel/resetModelHome` 删除聊天历史。
 - app-server 进程启动时附加 CLI 配置 `features.experimental_windows_sandbox=true`。真实 CLI 0.165 默认关闭 Windows 沙箱后端，未开启时写权限命令会被策略拒绝；该标志是 CLI 已支持的配置覆盖，不是协议扩展。
 
-## 4 SQLite v8
+## 4 SQLite 迁移
 
 `backend/storage/migrations.ts` 在 v1～v7 后追加 v8，已有历史迁移不改写。
 
@@ -51,6 +51,8 @@ v8 新增：
 
 迁移保持原子性；重复启动幂等；失败回滚；v1/v2/v6 升级测试验证既有项目、身份、窗口、设置、工作区、恢复记录和对话不丢失。
 
+v11 在 `chat_conversations` 新增可空的 `welcome_text`。新建对话时通过同一条 INSERT 保存开场白，旧记录保留 NULL。IPC 对话快照将其映射为可选的 `welcomeMessage`，前端在普通消息前渲染。它不写入 `chat_messages`，不参与远端历史合并、标题生成、提交和运行记录。
+
 ## 5 对话标识、权限与协议
 
 标识链：
@@ -60,6 +62,7 @@ projectId -> conversationId -> serviceId + threadId -> submissionId + turnId -> 
 ```
 
 - 每个对话首次发送时创建 thread，后续原 thread 续聊；不静默替换历史。
+- `thread/start` 和 `thread/resume` 的 `developerInstructions` 在工具箱说明后单独引用该对话保存的开场白，标明它仅供理解用户指代。热更新的 `collaborationMode` 只传行为说明，用户输入和技能调用中也不追加开场白。
 - 服务级连接负责认证和模型发现；执行连接按对话归属，多个对话分别持有执行进程和 thread，共享服务的稳定历史 home。
 - 三档权限均由真实运行层执行，默认只读：
 
@@ -96,7 +99,7 @@ projectId -> conversationId -> serviceId + threadId -> submissionId + turnId -> 
 - 未绑定项目仍可打开、浏览和进行普通对话；对话区显示“尚未绑定工具箱”和“选择工具箱”。绑定只保存工具箱类型，不初始化 `standardCase`、不覆盖已有文件；已绑定项目不支持本阶段随意换型。
 - 创建、打开或绑定项目时，`ToolboxCatalog` 按文件夹名读取一次对应工具箱并放入本次应用运行的进程内缓存（目录、`AGENTS.md` 正文、技能名称/描述/真实 `SKILL.md` 路径、`tools` 目录）；同一工具箱由多个项目/对话复用，后续普通消息不重扫目录也不重读 `AGENTS.md`。加载失败明确报告且不缓存失败结果，不会自动改绑其他工具箱。资源修改在用户重启应用后生效，不做文件监控/自动刷新。
 - 绑定工具箱后，普通消息从缓存生成有界 developer instructions；显式 `/技能名` 调用仍在该次请求中附加应用读取的当前原位 `SKILL.md` 正文（128 KiB 上限）和原始技能目录，不复制、不安装，也不会把其他技能全文注入普通消息。项目自身 AGENTS.md 仍由 Codex 从项目 cwd 加载，不被覆盖。显式技能被删除、不可读、超限或名称无效时返回明确错误，submission 保持未发送，不创建 turn。
-- 不复制工具箱资源到项目、应用缓存或 `CODEX_HOME`；不安装项目技能目录，不建立快照。
+- 可选的 `WELCOME.md` 与 `AGENTS.md` 一同加载并缓存。仅将开场白正文保存为对话快照，工具箱文件保持原位，不安装项目技能目录。
 - 工具箱被删除/改名时明确报告缺失，不自动绑定其他类型。
 
 ## 8 Python 环境内执行
