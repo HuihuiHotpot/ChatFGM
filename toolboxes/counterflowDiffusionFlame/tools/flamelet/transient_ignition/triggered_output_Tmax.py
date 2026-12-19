@@ -190,7 +190,7 @@ class TriggeredStateWriter:
 
         if self.in_startup_phase:
             # 启动阶段：
-            # 相对于上一张实际保存帧，每变化1 K保存一次。
+            # 相对于上一张实际保存帧，最大温差达到启动阈值时保存，默认阈值为 0.01 K。
             startup_triggered = (
                 delta_Tmax
                 >= self.startup_delta_t_threshold

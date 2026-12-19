@@ -23,7 +23,7 @@ def run_case(
         strain_rate,
         dt=5e-8,
         n_threads=16,
-        startup_delta_t_threshold=1.0,
+        startup_delta_t_threshold=0.01,
         regular_delta_t_threshold=10.0,
         n_Z=201,
 ):
