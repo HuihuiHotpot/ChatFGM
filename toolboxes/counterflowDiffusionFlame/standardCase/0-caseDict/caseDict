@@ -105,7 +105,7 @@ numericalSetup
 
         profileSaving
         {
-            startupDeltaTThreshold  1.0;    // K
+            startupDeltaTThreshold  0.01;    // K
             regularDeltaTThreshold  10.0;   // K
             nZPoints                201;    // Monitoring points in Z.
         }
