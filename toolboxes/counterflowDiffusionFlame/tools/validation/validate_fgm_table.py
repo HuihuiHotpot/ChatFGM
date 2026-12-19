@@ -195,8 +195,9 @@ def active_spans(z, source):
 def error_metrics(z, reference, residual, spans, active_length):
     max_index = int(np.argmax(np.abs(residual)))
     peak = float(np.max(np.abs(reference)))
+    active_mae = None
     percent = None
-    if peak > 0 and active_length > 0:
+    if active_length > 0:
         integral = 0.0
         for index, start, end, length in spans:
             first = residual[index]
@@ -206,11 +207,15 @@ def error_metrics(z, reference, residual, spans, active_length):
             # 残差跨零时，沿线性残差积分绝对值，分别计入零点两侧。
             mean = (a * a + b * b) / (2 * total) if a * b < 0 else total / 2
             integral += mean * length
-        percent = float(100 * integral / active_length / peak)
+        active_mae = float(integral / active_length)
+        if peak > 0:
+            percent = float(100 * integral / active_length / peak)
     return {
+        "reference_peak_abs": peak,
         "max_absolute_error": float(abs(residual[max_index])),
         "max_error_index": max_index,
         "max_error_z": float(z[max_index]),
+        "active_zone_mae": active_mae,
         "active_zone_nmae_percent": percent,
     }
 
