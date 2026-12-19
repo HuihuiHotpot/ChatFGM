@@ -243,6 +243,12 @@ export function ProjectTree({
   }, [editing?.focusKey]);
 
   useEffect(() => {
+    if (session.revealRequest?.id === session.selectedId) {
+      rowRefs.current.get(session.selectedId)?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [session.revealRequest, session.selectedId]);
+
+  useEffect(() => {
     const requestedId = focusRequestRef.current;
     if (!requestedId) {
       if (focusSelectedAfterUpdateRef.current && session.selectedId) {

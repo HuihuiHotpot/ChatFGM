@@ -761,7 +761,7 @@ export class ChatRuntimeManager {
   async getContext(input?: {
     projectId?: string;
     refresh?: boolean;
-  }): Promise<ChatCapabilityContext> {
+  }, onProgress?: (context: ChatCapabilityContext) => void): Promise<ChatCapabilityContext> {
     if (this.disposed) throw new Error('对话运行层已关闭。');
     const serviceId = this.getCurrentServiceId();
     const serviceName = this.getCurrentServiceName();
@@ -820,30 +820,37 @@ export class ChatRuntimeManager {
         defaultPermissionId: CHAT_READ_ONLY_PERMISSION,
       };
     }
-    const services = await Promise.all(
-      definitions.map((definition) =>
-        this.getServiceContext(
-          definition.serviceId,
-          input?.refresh === true,
-        ),
-      ),
-    );
-    const current = services.find(
-      (service) => service.serviceId === serviceId,
-    );
-    return {
-      serviceId,
-      serviceName: current?.serviceName ?? serviceName,
-      connection: current?.connection ?? 'error',
-      ...(current?.connectionMessage
-        ? { connectionMessage: current.connectionMessage }
-        : {}),
-      models: current?.models.map((model) => ({ ...model })) ?? [],
-      defaultModelId: current?.defaultModelId ?? null,
-      services,
-      permissions: this.permissions(),
-      defaultPermissionId: CHAT_READ_ONLY_PERMISSION,
+    const services: ChatServiceContext[] = definitions.map(definition => ({
+      serviceId: definition.serviceId,
+      serviceName: definition.serviceName,
+      connection: 'connecting', models: [], defaultModelId: null,
+    }));
+    const snapshot = (): ChatCapabilityContext => {
+      const current = services.find(
+        (service) => service.serviceId === serviceId,
+      );
+      return {
+        serviceId,
+        serviceName: current?.serviceName ?? serviceName,
+        connection: current?.connection ?? 'error',
+        ...(current?.connectionMessage
+          ? { connectionMessage: current.connectionMessage }
+          : {}),
+        models: current?.models.map((model) => ({ ...model })) ?? [],
+        defaultModelId: current?.defaultModelId ?? null,
+        services: [...services],
+        permissions: this.permissions(),
+        defaultPermissionId: CHAT_READ_ONLY_PERMISSION,
+      };
     };
+    let pending = definitions.length;
+    await Promise.all(definitions.map(async (definition, index) => {
+      const service = await this.getServiceContext(definition.serviceId, input?.refresh === true);
+      services[index] = service;
+      pending--;
+      if (pending && service.connection === 'connected') onProgress?.(snapshot());
+    }));
+    return snapshot();
   }
 
   async ensureConnection(

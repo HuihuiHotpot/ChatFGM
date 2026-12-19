@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import type {
   ChatMessage,
   ChatReference,
@@ -286,25 +287,27 @@ export interface ChatMessageViewProps {
   showRunTrace?: boolean;
   /** Only the last message of a run may show the run's terminal status. */
   showRunStatus?: boolean;
-  onToggleRun: () => void;
+  showCopy: boolean;
+  onToggleRun: (runId: string) => void;
   onCopy: (text: string) => void;
   onOpenLink: (href: string) => void;
 }
 
-export function ChatMessageView({
+export const ChatMessageView = memo(function ChatMessageView({
   message,
   run,
   expanded,
   waitingApproval,
   showRunTrace = true,
   showRunStatus = true,
+  showCopy,
   onToggleRun,
   onCopy,
   onOpenLink,
 }: ChatMessageViewProps) {
   if (message.role === 'user') {
     return (
-      <div className="msg-user">
+      <div className="msg-user" data-chat-row={message.id}>
         <div className="msg-bubble">
           {message.references?.length ? (
             <ReferenceChips
@@ -340,6 +343,7 @@ export function ChatMessageView({
           ? 'true'
           : undefined
       }
+      data-chat-row={message.id.startsWith('welcome:') ? undefined : message.id}
       data-message-id={message.id}
       data-run-status={run?.status}
     >
@@ -347,7 +351,7 @@ export function ChatMessageView({
         <RunTrace
           run={run}
           expanded={expanded}
-          onToggle={onToggleRun}
+          onToggle={() => onToggleRun(run.id)}
           waitingApproval={waitingApproval}
         />
       ) : null}
@@ -371,7 +375,7 @@ export function ChatMessageView({
       {showTrailingStatus ? (
         <p className="msg-run-state">{statusText}</p>
       ) : null}
-      {message.text ? (
+      {message.text && showCopy ? (
         <div className="msg-actions">
           <button
             type="button"
@@ -387,7 +391,7 @@ export function ChatMessageView({
       ) : null}
     </article>
   );
-}
+});
 
 export function PendingAgent({
   run,

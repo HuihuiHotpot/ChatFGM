@@ -4,6 +4,8 @@ import type { Logger } from '../platform/log';
 import type { DiskNode } from './types';
 import { PathPolicyError } from './path-policy';
 
+const compareNames = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+
 function sortedEntries(directory: string) {
   let entries;
   try {
@@ -19,10 +21,7 @@ function sortedEntries(directory: string) {
     if (left.isDirectory() !== right.isDirectory()) {
       return left.isDirectory() ? -1 : 1;
     }
-    return left.name.localeCompare(right.name, 'zh-CN', {
-      numeric: true,
-      sensitivity: 'base',
-    });
+    return compareNames.compare(left.name, right.name);
   });
 }
 
@@ -34,12 +33,17 @@ function sortedEntries(directory: string) {
 export function scanDiskTree(
   root: string,
   logger?: Logger,
+  previous?: readonly DiskNode[],
+  changed?: Set<string>,
 ): DiskNode[] {
   const visit = (
     directory: string,
     relativeDirectory: string,
     ancestors: ReadonlySet<string>,
+    old?: readonly DiskNode[],
   ): DiskNode[] => {
+    if (old && changed && !changed.has(directory)) return [...old];
+    const prior = new Map(old?.map(node => [node.name, node]));
     const nodes: DiskNode[] = [];
     for (const entry of sortedEntries(directory)) {
       const absolutePath = path.join(directory, entry.name);
@@ -73,7 +77,8 @@ export function scanDiskTree(
           relativePath,
           absolutePath,
           kind: 'folder',
-          children: visit(absolutePath, relativePath, nextAncestors),
+          children: visit(absolutePath, relativePath, nextAncestors,
+            prior.get(entry.name)?.kind === 'folder' ? prior.get(entry.name)?.children : undefined),
         });
       } else if (stat.isFile()) {
         nodes.push({
@@ -93,7 +98,7 @@ export function scanDiskTree(
   };
 
   const rootKey = path.resolve(root).toLowerCase();
-  return visit(root, '', new Set([rootKey]));
+  return visit(root, '', new Set([rootKey]), previous);
 }
 
 export function flattenDiskTree(nodes: readonly DiskNode[]): DiskNode[] {

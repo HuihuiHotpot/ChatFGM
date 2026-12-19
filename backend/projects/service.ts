@@ -1,3 +1,4 @@
+import { ProjectIO } from '../filesystem/io';
 import {
   clipboard,
   dialog,
@@ -73,11 +74,10 @@ import {
 import { scanDiskTree } from '../filesystem/tree';
 import type { DiskNode } from '../filesystem/types';
 import {
-  currentVersion,
+  createDocumentFile,
   decodeTextFile,
-  encodeText,
+  saveDocument,
   TextFileError,
-  writeFileAtomically,
 } from '../filesystem/text';
 
 export interface ProjectServiceOptions {
@@ -253,6 +253,9 @@ function assertToolboxOutsideTarget(
 }
 
 export class ProjectService {
+  private readonly io: ProjectIO;
+  private readonly reader: ProjectIO;
+  private reading = 0;
   private readonly store: ProjectStore;
   private readonly database: ApplicationDatabase;
   private readonly resourceCleanup: ProjectResourceCleanup;
@@ -291,6 +294,8 @@ export class ProjectService {
     this.database = options.database;
     this.resourceCleanup = new ProjectResourceCleanup(options.database, options.attachmentRoot);
     this.appPath = options.appPath;
+    this.io = new ProjectIO(this.appPath);
+    this.reader = new ProjectIO(this.appPath);
     this.logger = options.logger;
     this.getMainWindow = options.getMainWindow;
     this.toolboxCatalog =
@@ -571,6 +576,7 @@ export class ProjectService {
           throw error;
         }
         const creation = this.creationFor(canonical);
+        const journal = path.join(path.dirname(this.database.databasePath), 'project-initializations');
         let snapshot: ProjectSnapshot;
         try {
           if (JSON.stringify(this.store.listProjectsByPathKey(pathKey).map((project) => project.id)) !== JSON.stringify(ids)) {
@@ -579,15 +585,20 @@ export class ProjectService {
           if (!isDirectoryEmpty(canonical) && !confirmedOverwrite) {
             throw this.overwriteConfirmationError(canonical, ids);
           }
-          const id = creation.initialize(toolbox.standardCasePath, undefined, {
+          const { projectId: id, nodes } = await this.io.run({
+            initialize: canonical,
+            journal,
+            source: toolbox.standardCasePath,
             replaceExisting: replacing,
-          });
+          }, () => ({
+            projectId: creation.initialize(toolbox.standardCasePath, undefined, { replaceExisting: replacing }),
+            nodes: scanDiskTree(canonical, this.logger),
+          }));
           snapshot = this.database.runInTransaction(() => {
             if (owner) this.store.retireProject(owner.id);
             const project = this.store.createProject({ id,
               name: path.basename(canonical) || canonical, path: canonical,
               pathKey, toolboxId: toolbox.name });
-            const nodes = scanDiskTree(canonical, this.logger);
             const records = this.store.syncDiskTree(project.id, nodes, true);
             this.resourceCleanup.plan(ids, id);
             for (const previousId of ids) this.store.deleteProject(previousId);
@@ -616,7 +627,9 @@ export class ProjectService {
         // Commit is the ownership boundary. Cleanup failure must not report a
         // committed project as uncreated; the durable intent can finish on open.
         try {
-          const cleanupWarning = this.recoverCreation(canonical);
+          const cleanupWarning = await this.io.run({
+            cleanup: canonical, journal, committedId: snapshot.project.id,
+          }, () => this.recoverCreation(canonical));
           if (cleanupWarning) {
             snapshot.cleanupWarning = `新项目已创建，但${cleanupWarning}`;
           }
@@ -663,6 +676,10 @@ export class ProjectService {
   }
 
   async openProject(input: OpenProjectInput): Promise<ProjectSnapshot> {
+    return this.runQueued(`create:${normalizePathKey(path.resolve(input.path))}`, () => this.openAfterCreation(input));
+  }
+
+  private async openAfterCreation(input: OpenProjectInput): Promise<ProjectSnapshot> {
     const recoveryWarning = this.recoverCreation(path.resolve(input.path));
     this.rememberCreationWarning(input.path, recoveryWarning);
     const canonical = assertExistingDirectory(input.path);
@@ -755,7 +772,7 @@ export class ProjectService {
    * Re-reads the complete project tree after external (Agent) file changes.
    * The scan is serialized per project with the other tree operations.
    */
-  async rescanProject(projectId: string): Promise<{
+  async rescanProject(projectId: string, changes?: string[]): Promise<{
     snapshot: ProjectSnapshot;
     revision: number;
     changedFileIdentities: readonly string[];
@@ -764,7 +781,7 @@ export class ProjectService {
     return this.runQueued(`project:${projectId}`, async () => {
       const { project } = this.resolveProject(projectId);
       const before = this.store.listEntries(projectId);
-      const scanned = await this.scanProjectInternal(project, before, true, {});
+      const scanned = await this.scanProjectInternal(project, before, true, { changes });
       const revision = (this.fileSyncRevisions.get(projectId) ?? 0) + 1;
       this.fileSyncRevisions.set(projectId, revision);
       return {
@@ -800,10 +817,15 @@ export class ProjectService {
     }
     const absolute = absolutePathFor(project, entry);
     assertNoLinks(project.path, absolute);
+    // Keep a live log on the same worker, and use both lanes for tab restore.
+    const lane = this.reading && !/\.log$/i.test(absolute) ? this.io : this.reader;
+    this.reading++;
     try {
-      return decodeTextFile(absolute);
+      return await lane.run({ file: absolute, baseVersion: input.baseVersion }, () => decodeTextFile(absolute));
     } catch (error) {
       throw this.wrap('file-read-failed', error);
+    } finally {
+      this.reading--;
     }
   }
 
@@ -848,7 +870,7 @@ export class ProjectService {
       }
       throw this.wrap('file-link-unavailable', error);
     }
-    if (!stat.isFile()) {
+    if (!stat.isFile() && !stat.isDirectory()) {
       throw new ProjectServiceError('not-a-file', '链接目标不是文件。');
     }
 
@@ -856,6 +878,10 @@ export class ProjectService {
       project.id,
       path.relative(project.path, absolute),
     );
+    if (stat.isDirectory()) {
+      if (indexed?.kind !== 'folder') return null;
+      return { id: indexed.entryId, name: indexed.name, kind: 'folder', path: absolute };
+    }
     if (indexed?.kind !== 'file') return null;
     const resolved = this.resolveFileEntry(project.id, indexed.entryId);
     return {
@@ -924,49 +950,27 @@ export class ProjectService {
       }
       assertNoLinks(project.path, absolute);
       try {
-        let decoded: ReturnType<typeof decodeTextFile>;
-        try {
-          decoded = decodeTextFile(absolute, { strictTrailing: true });
-        } catch (error) {
-          throw this.wrap('file-save-failed', error);
-        }
-        if (decoded.version !== input.expectedVersion) {
-          // `force` is an explicit user confirmation for the exact version the
-          // conflict dialog saw. Any newer external change produces a fresh
-          // conflict instead of being overwritten.
+        // A draft persisted while the worker is writing can contain newer typing.
+        const saveStartedAt = new Date().toISOString();
+        const saved = await this.io.run({ save: absolute, input }, () => saveDocument(absolute, input));
+        if (saved.conflict !== undefined) {
           throw new ProjectServiceError(
             'version-conflict',
-            input.force
-              ? '文件在确认覆盖前再次被外部修改，保存已取消；编辑内容仍保留。'
-              : '文件已被外部修改，保存已取消；编辑内容仍保留。',
-            { currentVersion: decoded.version },
+            saved.duringWrite
+              ? '文件在保存期间被外部修改，保存已取消；编辑内容仍保留。'
+              : input.force
+                ? '文件在确认覆盖前再次被外部修改，保存已取消；编辑内容仍保留。'
+                : '文件已被外部修改，保存已取消；编辑内容仍保留。',
+            { currentVersion: saved.conflict },
           );
         }
-        // The file keeps the encoding it was read with. BOM and newline
-        // choices are explicit renderer overrides when provided.
-        const bom =
-          decoded.encoding === 'utf-8' ? (input.bom ?? decoded.bom) : decoded.bom;
-        const newline = input.newline ?? decoded.newline;
-        const bytes = encodeText(input.content, {
-          encoding: decoded.encoding,
-          bom,
-          newline,
-        });
-        const beforeWrite = currentVersion(absolute);
-        if (beforeWrite !== input.expectedVersion) {
-          throw new ProjectServiceError(
-            'version-conflict',
-            '文件在保存期间被外部修改，保存已取消；编辑内容仍保留。',
-            { currentVersion: beforeWrite },
-          );
-        }
-        writeFileAtomically(absolute, bytes);
-        const version = currentVersion(absolute);
+        const version = saved.version;
         try {
           this.store.recordSavedVersion(
             project.id,
             entry.entryId,
             version,
+            saveStartedAt,
           );
         } catch (markerError) {
           this.logger.error('saved-version-marker-failed', {
@@ -1002,13 +1006,10 @@ export class ProjectService {
       if (typeof input.content !== 'string') {
         throw new ProjectServiceError('invalid-arguments', '保存内容无效。');
       }
-      const bytes = encodeText(input.content, {
-        encoding: 'utf-8',
-        bom: false,
-        newline: '\n',
-      });
+      let version: string;
       try {
-        writeFileAtomically(target, bytes);
+        version = await this.io.run({ create: target, content: input.content },
+          () => createDocumentFile(target, input.content));
       } catch (error) {
         throw this.wrap('file-save-as-failed', error);
       }
@@ -1034,7 +1035,7 @@ export class ProjectService {
         tree: snapshot.tree,
         fileIdentity: entry.id,
         path: entry.path,
-        version: currentVersion(target),
+        version,
       };
     });
   }
@@ -1188,7 +1189,7 @@ export class ProjectService {
       const oldEntries = this.store.listEntries(project.id);
       let removeError: unknown;
       try {
-        removePath(absolute);
+        await this.io.run({ remove: absolute }, () => removePath(absolute));
       } catch (error) {
         removeError = error;
       }
@@ -1342,8 +1343,10 @@ export class ProjectService {
         );
       }
       if (input.mode === 'copy') {
+        let copied = false;
         try {
-          copyPath(sourceAbsolute, target);
+          await this.io.run({ copy: sourceAbsolute, target }, () => copyPath(sourceAbsolute, target));
+          copied = true;
           const snapshot = await this.scanProject(project);
           const targetEntry = this.findEntryByAbsolute(snapshot.tree, target);
           return {
@@ -1352,9 +1355,9 @@ export class ProjectService {
             ...(targetEntry ? { targetEntryId: targetEntry.id } : {}),
           };
         } catch (error) {
-          if (pathExists(target)) {
+          if (copied && pathExists(target)) {
             try {
-              removePath(target);
+              await this.io.run({ remove: target }, () => removePath(target));
             } catch {
               // Preserve the operation error.
             }
@@ -1849,6 +1852,7 @@ export class ProjectService {
     previousEntries: readonly EntryRecord[],
     publishChanges: boolean,
     options: {
+      changes?: string[];
       localFileIdentities?: readonly string[];
       localDeletedIdentities?: readonly string[];
     },
@@ -1857,7 +1861,10 @@ export class ProjectService {
     changedFileIdentities: string[];
     deletedFileIdentities: string[];
   }> {
-    const nodes = scanDiskTree(project.path, this.logger);
+    const nodes = await this.io.run(
+      { root: project.path, changes: options.changes },
+      () => scanDiskTree(project.path, this.logger),
+    );
     const records = this.store.syncDiskTree(project.id, nodes);
     const byPath = new Map(
       records.map((record) => [record.relativePathKey, record]),

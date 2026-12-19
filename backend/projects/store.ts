@@ -157,6 +157,7 @@ export class ProjectStore {
     projectId: string,
     fileIdentity: string,
     version: string,
+    saveStartedAt: string,
   ): void {
     this.database
       .prepare(
@@ -167,7 +168,7 @@ export class ProjectStore {
            version = excluded.version,
            updated_at = excluded.updated_at`,
       )
-      .run(projectId, fileIdentity, version, new Date().toISOString());
+      .run(projectId, fileIdentity, version, saveStartedAt);
   }
 
   deleteProject(projectId: string): void {
@@ -255,6 +256,21 @@ export class ProjectStore {
              FROM project_entries WHERE project_id = ?`,
         )
         .all(projectId) as unknown as EntryRow[];
+      const remove = this.database.prepare(
+        'DELETE FROM project_entries WHERE project_id = ? AND entry_id = ?',
+      );
+      const insert = this.database.prepare(
+        `INSERT INTO project_entries
+           (project_id, entry_id, parent_entry_id, name,
+            relative_path, relative_path_key, kind)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const update = this.database.prepare(
+        `UPDATE project_entries
+            SET parent_entry_id = ?, name = ?, relative_path = ?,
+                relative_path_key = ?, kind = ?
+          WHERE project_id = ? AND entry_id = ?`,
+      );
       const existingByPath = new Map(
         existingRows.map((row) => [row.relative_path_key, row]),
       );
@@ -279,14 +295,13 @@ export class ProjectStore {
             kind: node.kind,
           };
           if (existing) {
-            this.database
-              .prepare(
-                `UPDATE project_entries
-                    SET parent_entry_id = ?, name = ?, relative_path = ?,
-                        relative_path_key = ?, kind = ?
-                  WHERE project_id = ? AND entry_id = ?`,
-              )
-              .run(
+            if (
+              existing.parent_entry_id !== parentEntryId ||
+              existing.name !== node.name ||
+              existing.relative_path !== node.relativePath ||
+              existing.kind !== node.kind
+            ) {
+              update.run(
                 record.parentEntryId,
                 record.name,
                 record.relativePath,
@@ -295,23 +310,17 @@ export class ProjectStore {
                 projectId,
                 record.entryId,
               );
+            }
           } else {
-            this.database
-              .prepare(
-                `INSERT INTO project_entries
-                   (project_id, entry_id, parent_entry_id, name,
-                    relative_path, relative_path_key, kind)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-              )
-              .run(
-                record.projectId,
-                record.entryId,
-                record.parentEntryId,
-                record.name,
-                record.relativePath,
-                record.relativePathKey,
-                record.kind,
-              );
+            insert.run(
+              record.projectId,
+              record.entryId,
+              record.parentEntryId,
+              record.name,
+              record.relativePath,
+              record.relativePathKey,
+              record.kind,
+            );
           }
           records.push(record);
           visit(node.children, record.entryId);
@@ -321,11 +330,7 @@ export class ProjectStore {
 
       for (const row of existingRows) {
         if (seen.has(row.relative_path_key)) continue;
-        this.database
-          .prepare(
-            'DELETE FROM project_entries WHERE project_id = ? AND entry_id = ?',
-          )
-          .run(projectId, row.entry_id);
+        remove.run(projectId, row.entry_id);
       }
       return records;
     };

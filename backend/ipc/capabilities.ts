@@ -314,6 +314,8 @@ export interface OpenProjectInput {
 }
 
 export interface ReadFileInput {
+  /** Request a suffix only if the reader can verify this exact base. */
+  baseVersion?: string;
   projectId: string;
   fileIdentity: string;
 }
@@ -446,6 +448,8 @@ export interface PasteEntryInput {
 }
 
 export interface ReadFileResult {
+  /** Only for a verified log append. content then holds the suffix. */
+  appendToVersion?: string;
   content: string;
   /** Opaque token for the bytes read from disk. */
   version?: string;
@@ -634,6 +638,7 @@ export interface ChatMessage {
   id: string;
   conversationId: string;
   role: ChatMessageRole;
+  phase?: 'commentary' | 'final_answer';
   text: string;
   format: ChatMessageFormat;
   order: number;
@@ -681,6 +686,7 @@ export interface ChatStep {
 }
 
 export interface ChatRun {
+  canRetryStop?: boolean;
   id: string;
   conversationId: string;
   submissionId: string;
@@ -767,6 +773,8 @@ export interface RespondChatApprovalInput {
 }
 
 export interface ChatConversationUiState {
+  /** First visible message and its vertical offset within the scrollport. */
+  readingAnchor?: { messageId: string; offset: number };
   scrollTop: number;
   followLatest: boolean;
   expandedRunIds: readonly string[];

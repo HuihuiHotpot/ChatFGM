@@ -57,7 +57,7 @@ export function parseCsv(source: string): CsvParseResult {
       }
       return {
         ok: false,
-        message: `第 ${line} 行：引号字段后存在非法字符“${char}”`,
+        message: `第 ${line} 行：引用字段结束后存在非法字符“${char}”`,
       };
     }
 
@@ -65,7 +65,7 @@ export function parseCsv(source: string): CsvParseResult {
       if (state !== 'start') {
         return {
           ok: false,
-          message: `第 ${line} 行：引号格式错误`,
+          message: `第 ${line} 行：非法引号结构`,
         };
       }
       state = 'quoted';

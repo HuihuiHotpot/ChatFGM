@@ -15,7 +15,7 @@ import type {
   CsvViewState,
   OpenDocument,
 } from '../../state/workspace';
-import { csvColumnCount, parseCsv } from './csv';
+import { csvColumnCount, parseCsv, type CsvParseResult } from './csv';
 import {
   DEFAULT_COLUMN_WIDTH,
   MAX_COLUMN_WIDTH,
@@ -43,18 +43,30 @@ interface ResizeDrag {
   width: number;
 }
 
-export function CsvViewer({
-  document,
-  active,
-  onViewChange,
-  onCopyValue,
-}: CsvViewerProps) {
-  const parsed = useMemo(() => parseCsv(document.content), [
-    document.content,
-  ]);
+export function CsvViewer(props: CsvViewerProps) {
+  const source = props.document.content;
+  const small = useMemo(() => source.length < 256 * 1024 ? parseCsv(source) : null, [source]);
+  const [loaded, setLoaded] = useState<{ source: string; result: CsvParseResult }>();
+  const parsed = small ?? (loaded?.source === source ? loaded.result : null);
+  useEffect(() => {
+    if (parsed || !props.active) return;
+    const worker = new Worker(new URL('./csv-worker.ts', import.meta.url), { type: 'module' });
+    worker.onmessage = ({ data }) => setLoaded({ source, result: data });
+    worker.onerror = () => setLoaded({ source, result: { ok: false, message: 'CSV 读取失败。' } });
+    worker.postMessage(source);
+    return () => worker.terminate();
+  }, [source, parsed, props.active]);
+  if (!parsed) return <div className="csv-sheet" data-viewer-kind="csv"><p className="grid-notice" role="status">加载中…</p></div>;
+  return <CsvGrid {...props} parsed={parsed} />;
+}
+
+function CsvGrid({
+  document, active, onViewChange, onCopyValue, parsed,
+}: CsvViewerProps & { parsed: CsvParseResult }) {
   const rows = parsed.ok ? parsed.rows : [];
   const dataRows = rows.length;
-  const dataColumns = parsed.ok ? csvColumnCount(rows) : 0;
+  const dataColumns = useMemo(() => parsed.ok ? csvColumnCount(parsed.rows) : 0, [parsed]);
+  const [offset, setOffset] = useState({ top: document.csvView.scrollTop, left: document.csvView.scrollLeft });
   const viewRef = useRef<HTMLDivElement>(null);
   const tableRef = useRef<HTMLTableElement>(null);
   const scrollFrameRef = useRef(0);
@@ -231,6 +243,27 @@ export function CsvViewer({
   const tableWidth =
     48 + renderedWidths.reduce((sum, width) => sum + width, 0);
 
+  const virtual = renderedRows * renderedColumns > 5000;
+  const rowStart = virtual ? Math.max(0, Math.min(renderedRows - 1, Math.floor(offset.top / 26) - 6)) : 0;
+  const rowEnd = virtual ? Math.min(renderedRows, rowStart + 14 + Math.ceil(viewport.height / 26)) : renderedRows;
+  const edges = useMemo(() => {
+    const result = [0];
+    for (const w of renderedWidths) result.push(result[result.length - 1] + w);
+    return result;
+  }, [renderedWidths]);
+  let colStart = 0;
+  let colEnd = renderedColumns;
+  if (virtual) {
+    while (colStart + 1 < colEnd && edges[colStart + 1] < offset.left - 200) colStart++;
+    while (colEnd > colStart + 1 && edges[colEnd - 1] > offset.left + viewport.width + 200) colEnd--;
+  }
+  const leftGap = edges[colStart];
+  const rightGap = edges[renderedColumns] - edges[colEnd];
+  const span = colEnd - colStart + 1 + Number(!!leftGap) + Number(!!rightGap);
+  const spacer = (count: number) => count > 0 ? (
+    <tr aria-hidden="true"><td colSpan={span} style={{ height: count * 26, border: 0, padding: 0 }} /></tr>
+  ) : null;
+
   function currentCell(): string {
     if (!parsed.ok || dataRows === 0 || dataColumns === 0) return '';
     return rows[selected.row]?.[selected.col] ?? '';
@@ -246,6 +279,13 @@ export function CsvViewer({
     const cell = tableRef.current?.querySelector<HTMLElement>(
       `td.csv-cell[data-row="${next.row}"][data-col="${next.col}"]`,
     );
+    if (viewRef.current && !cell) {
+      const view = viewRef.current;
+      view.focus({ preventScroll: true });
+      if (next.row < rowStart || next.row >= rowEnd) view.scrollTop = next.row * 26;
+      if (next.col < colStart || next.col >= colEnd) view.scrollLeft = edges[next.col];
+      setOffset({ top: view.scrollTop, left: view.scrollLeft });
+    }
     if (viewRef.current && cell) {
       viewRef.current.focus({ preventScroll: true });
       revealGridCell(viewRef.current, cell);
@@ -296,6 +336,7 @@ export function CsvViewer({
     if (scrollFrameRef.current) return;
     scrollFrameRef.current = window.requestAnimationFrame(() => {
       scrollFrameRef.current = 0;
+      if (virtual) setOffset(lastScrollRef.current);
       onViewChange({
         scrollTop: view.scrollTop,
         scrollLeft: view.scrollLeft,
@@ -366,7 +407,7 @@ export function CsvViewer({
     return (
       <div className="csv-sheet" data-viewer-kind="csv">
         <p className="grid-notice" role="alert">
-          {parsed.message}
+          CSV 格式错误：{parsed.message}
         </p>
       </div>
     );
@@ -417,9 +458,11 @@ export function CsvViewer({
         >
           <colgroup>
             <col style={{ width: '48px' }} />
-            {renderedWidths.map((width, index) => (
+            {leftGap > 0 && <col style={{ width: leftGap }} />}
+            {renderedWidths.slice(colStart, colEnd).map((width, index) => (
               <col key={index} style={{ width: `${width}px` }} />
             ))}
+            {rightGap > 0 && <col style={{ width: rightGap }} />}
           </colgroup>
           <thead>
             <tr>
@@ -428,7 +471,9 @@ export function CsvViewer({
                 scope="col"
                 aria-label="行号"
               />
-              {Array.from({ length: renderedColumns }, (_, col) => {
+              {leftGap > 0 && <th aria-hidden="true" />}
+              {Array.from({ length: colEnd - colStart }, (_, index) => {
+                const col = index + colStart;
                 const isFiller = col >= dataColumns;
                 return (
                   <th
@@ -453,10 +498,13 @@ export function CsvViewer({
                   </th>
                 );
               })}
+              {rightGap > 0 && <th aria-hidden="true" />}
             </tr>
           </thead>
           <tbody>
-            {Array.from({ length: renderedRows }, (_, row) => {
+            {spacer(rowStart)}
+            {Array.from({ length: rowEnd - rowStart }, (_, index) => {
+              const row = rowStart + index;
               const isFillerRow = row >= dataRows;
               return (
                 <tr key={row} aria-hidden={isFillerRow || undefined}>
@@ -469,9 +517,11 @@ export function CsvViewer({
                   >
                     {row + 1}
                   </th>
+                  {leftGap > 0 && <td aria-hidden="true" />}
                   {Array.from(
-                    { length: renderedColumns },
-                    (_, col) => {
+                    { length: colEnd - colStart },
+                    (_, position) => {
+                      const col = position + colStart;
                       const isData =
                         !isFillerRow && col < dataColumns;
                       const value = isData
@@ -500,9 +550,11 @@ export function CsvViewer({
                       );
                     },
                   )}
+                  {rightGap > 0 && <td aria-hidden="true" />}
                 </tr>
               );
             })}
+            {spacer(renderedRows - rowEnd)}
           </tbody>
         </table>
       </div>

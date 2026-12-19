@@ -47,16 +47,52 @@ export function CodeEditor({
   const followOutputRef = useRef(true);
 
   const language = languageForFileName(document.name);
+  const log = language === 'plaintext' && /\.log$/i.test(document.name);
+  const logState = useRef<{ version?: string; lines: number; endsInCR: boolean } | null>(null);
   const highlighted = useMemo(
-    () => highlightCode(document.content, language),
-    [document.content, language],
+    () => log ? '' : highlightCode(document.content, language),
+    [document.content, language, log],
   );
   const lineNumbers = useMemo(() => {
-    const count = Math.max(1, document.content.split('\n').length);
-    return Array.from({ length: count }, (_, index) =>
-      String(index + 1),
-    ).join('\n');
-  }, [document.content]);
+    if (log) return null;
+    const count = document.content.split('\n').length;
+    return Array.from({ length: count }, (_, index) => String(index + 1)).join('\n');
+  }, [document.content, log]);
+
+  // Plain logs need no highlight overlay. Keep the native editable textarea
+  // and update just the new characters and line numbers on a verified append.
+  useLayoutEffect(() => {
+    const input = inputRef.current;
+    const gutter = gutterRef.current;
+    if (!log || !input || !gutter) {
+      logState.current = null;
+      return;
+    }
+    const prior = logState.current;
+    const delta = document.logAppend;
+    if (prior && delta && delta.from === prior.version && !document.dirty) {
+      const raw = prior.endsInCR && delta.suffix.startsWith('\n')
+        ? delta.suffix.slice(1) : delta.suffix;
+      const suffix = raw.replace(/\r\n?/g, '\n');
+      if (suffix) input.setRangeText(suffix, input.textLength, input.textLength, 'preserve');
+      const added = suffix.split('\n').length - 1;
+      if (added) {
+        gutter.append(Array.from({ length: added }, (_, i) => '\n' + (prior.lines + i + 1)).join(''));
+      }
+      logState.current = {
+        version: document.version, lines: prior.lines + added,
+        endsInCR: delta.suffix ? delta.suffix.endsWith('\r') : prior.endsInCR,
+      };
+      return;
+    }
+    const text = document.content.replace(/\r\n?/g, '\n');
+    if (input.value !== text) input.value = text;
+    const lines = text.split('\n').length;
+    if (prior?.lines !== lines) {
+      gutter.textContent = Array.from({ length: lines }, (_, i) => String(i + 1)).join('\n');
+    }
+    logState.current = { version: document.version, lines, endsInCR: document.content.endsWith('\r') };
+  }, [log, document.version, document.content, document.logAppend, document.dirty]);
 
   function syncScroll() {
     const input = inputRef.current;
@@ -173,7 +209,7 @@ export function CodeEditor({
     if (!input || previous === document.content) return;
     previousContentRef.current = document.content;
     if (!active) return;
-    const appended = document.content.startsWith(previous);
+    const appended = document.logAppend || document.content.startsWith(previous);
     if (appended && followOutputRef.current) {
       input.scrollTop = input.scrollHeight;
       lastScrollRef.current = {
@@ -262,14 +298,16 @@ export function CodeEditor({
           // textarea normalizes CRLF/CR to LF. Keep React's tracked value in
           // the same form so a native change on blur cannot invent an edit
           // after an external read restored the original disk newlines.
-          value={document.content.replace(/\r\n?/g, '\n')}
+          value={log ? undefined : document.content.replace(/\r\n?/g, '\n')}
+          style={log ? { color: 'var(--text)', WebkitTextFillColor: 'currentColor' } : undefined}
           wrap="off"
           spellCheck={false}
           autoComplete="off"
           autoCapitalize="off"
           data-document-identity={document.identity}
           data-viewer-kind="editor"
-          onChange={(event) => onChange(event.target.value)}
+          onInput={log ? (event) => onChange(event.currentTarget.value) : undefined}
+          onChange={log ? undefined : (event) => onChange(event.target.value)}
           onScroll={handleScroll}
           onSelect={handleSelectionEvent}
           onKeyUp={handleSelectionEvent}

@@ -1,6 +1,7 @@
 import type { RecentProject } from '../types';
 import {
   sessionReducer,
+  createHtmlViewState,
 } from './workspace';
 import type { ProjectSession, SessionAction } from './workspace';
 import {
@@ -131,11 +132,16 @@ export function appDataReducer(
       };
     }
 
-    case 'close-project':
-      return {
-        ...state,
-        currentProjectId: null,
-      };
+    case 'close-project': {
+      const id = state.currentProjectId;
+      if (!id) return state;
+      const session = state.sessions[id];
+      const tabs = session.tabs.map(tab => tab.viewerKind === 'html'
+        ? { ...tab, htmlView: createHtmlViewState() } : tab);
+      return { ...state, currentProjectId: null, sessions: {
+        ...state.sessions, [id]: { ...session, tabs },
+      } };
+    }
 
     case 'session': {
       const session = state.sessions[action.projectId];

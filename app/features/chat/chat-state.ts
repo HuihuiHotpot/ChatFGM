@@ -317,42 +317,67 @@ function sortOrder(
   });
 }
 
+function compareMessages(left: ChatMessage, right: ChatMessage) {
+  return (
+    left.order - right.order ||
+    left.createdAt - right.createdAt ||
+    left.id.localeCompare(right.id)
+  );
+}
+
+function acceptsMessage(current: ChatMessage, incoming: ChatMessage) {
+  return incoming.revision > current.revision ||
+    (incoming.revision === current.revision &&
+      incoming.text.length >= current.text.length);
+}
+
+// Streaming deltas replace a message without changing grouping or order.
+// Reuse the same structural key until the owning run, phase or order changes.
+const layouts = new WeakMap<readonly ChatMessage[], readonly ChatMessage[]>();
+
+export function messageLayout(messages?: readonly ChatMessage[]) {
+  return messages && (layouts.get(messages) ?? messages);
+}
+
 function upsertMessage(
-  messages: readonly ChatMessage[],
+  messages: ChatMessage[],
   incoming: ChatMessage,
 ): ChatMessage[] {
-  const next = [...messages];
-  const index = next.findIndex((message) => message.id === incoming.id);
+  const last = messages.at(-1);
+  const index = last?.id === incoming.id
+    ? messages.length - 1
+    : messages.findIndex((message) => message.id === incoming.id);
   if (index === -1) {
-    next.push(incoming);
-  } else {
-    const current = next[index];
-    if (incoming.revision < current.revision) return next;
-    if (
-      incoming.revision === current.revision &&
-      incoming.text.length < current.text.length
-    ) {
-      return next;
-    }
-    next[index] = incoming;
+    const next = [...messages, incoming];
+    return last && compareMessages(last, incoming) > 0
+      ? next.sort(compareMessages)
+      : next;
   }
-  return next.sort(
-    (left, right) =>
-      left.order - right.order ||
-      left.createdAt - right.createdAt ||
-      left.id.localeCompare(right.id),
-  );
+  const current = messages[index];
+  if (!acceptsMessage(current, incoming)) return messages;
+  const next = [...messages];
+  next[index] = incoming;
+  // Streamed text usually replaces the last row without changing its position.
+  if (compareMessages(current, incoming) !== 0) return next.sort(compareMessages);
+  if (current.role === incoming.role && current.runId === incoming.runId &&
+      current.phase === incoming.phase && Boolean(current.text) === Boolean(incoming.text)) {
+    layouts.set(next, messageLayout(messages)!);
+  }
+  return next;
 }
 
 function mergeMessages(
   current: readonly ChatMessage[],
   incoming: readonly ChatMessage[],
 ): ChatMessage[] {
-  let next = [...current];
+  const merged = new Map(current.map((message) => [message.id, message]));
   for (const message of incoming) {
-    next = upsertMessage(next, message);
+    const previous = merged.get(message.id);
+    if (!previous || acceptsMessage(previous, message)) {
+      merged.set(message.id, message);
+    }
   }
-  return next;
+  return [...merged.values()].sort(compareMessages);
 }
 
 function isTerminal(status: ChatRunStatus): boolean {
@@ -428,34 +453,48 @@ function updateSummaryForRun(
   };
 }
 
-function latestKnownRun(
-  runs: Record<string, ChatRun>,
-  messages: readonly ChatMessage[],
-): ChatRun | null {
-  return (
-    Object.values(runs)
-      .sort((left, right) =>
-        compareRunRecency(left, right, messages),
-      )
-      .at(-1) ?? null
-  );
+interface RunIndex {
+  layout: readonly ChatMessage[];
+  latest: ChatRun | null;
+  active: ChatRun | null;
+  unsettled: ChatRun | null;
+}
+
+const runIndexes = new WeakMap<Record<string, ChatRun>, RunIndex>();
+
+function indexRuns(runs: Record<string, ChatRun>, messages: readonly ChatMessage[]) {
+  const layout = messageLayout(messages)!;
+  const cached = runIndexes.get(runs);
+  if (cached?.layout === layout) return cached;
+  const index: RunIndex = { layout, latest: null, active: null, unsettled: null };
+  const newer = (a: ChatRun, b: ChatRun | null) => !b || compareRunRecency(a, b, messages) >= 0;
+  for (const run of Object.values(runs)) {
+    if (newer(run, index.latest)) index.latest = run;
+    if (run.status !== 'running' && run.status !== 'unknown') continue;
+    if (newer(run, index.unsettled)) index.unsettled = run;
+    if ((run.status === 'running' || run.canRetryStop) && newer(run, index.active)) index.active = run;
+  }
+  runIndexes.set(runs, index);
+  return index;
 }
 
 function runStartTime(run: ChatRun): number {
   return run.startedAt ?? run.finishedAt ?? 0;
 }
 
-function runRoundOrder(
-  run: ChatRun,
-  messages: readonly ChatMessage[],
-): number {
-  let order = -1;
-  for (const message of messages) {
-    if (message.runId === run.id) {
-      order = Math.max(order, message.order);
+const roundOrders = new WeakMap<readonly ChatMessage[], Map<string, number>>();
+
+function runRoundOrder(run: ChatRun, messages: readonly ChatMessage[]): number {
+  const layout = messageLayout(messages)!;
+  let orders = roundOrders.get(layout);
+  if (!orders) {
+    orders = new Map();
+    for (const message of layout) {
+      if (message.runId) orders.set(message.runId, Math.max(orders.get(message.runId) ?? -1, message.order));
     }
+    roundOrders.set(layout, orders);
   }
-  return order;
+  return orders.get(run.id) ?? -1;
 }
 
 /**
@@ -481,21 +520,14 @@ export function latestRunForConversation(
   conversation: ChatConversationState | null,
 ): ChatRun | null {
   return conversation
-    ? latestKnownRun(conversation.runs, conversation.messages)
+    ? indexRuns(conversation.runs, conversation.messages).latest
     : null;
 }
 
 function latestKnownMessage(
   messages: readonly ChatMessage[],
 ): ChatMessage | null {
-  return (
-    [...messages].sort(
-      (left, right) =>
-        left.order - right.order ||
-        left.createdAt - right.createdAt ||
-        left.id.localeCompare(right.id),
-    ).at(-1) ?? null
-  );
+  return messages.at(-1) ?? null;
 }
 
 function summaryWithLocalState(
@@ -505,7 +537,7 @@ function summaryWithLocalState(
   draft: string,
   references: readonly ChatReference[],
 ): ChatConversationSummary {
-  const run = latestKnownRun(runs, messages);
+  const run = indexRuns(runs, messages).latest;
   const message = latestKnownMessage(messages);
   return {
     ...base,
@@ -624,10 +656,10 @@ function mergeSnapshot(
   // Merge records first. The snapshot may have been captured before live
   // messages/runs arrived, so it must never replace a newer record set.
   const messages = mergeMessages(current.messages, snapshot.messages);
-  const runs = snapshot.runs.reduce(
-    (nextRuns, run) => upsertRun(nextRuns, run),
-    current.runs,
-  );
+  const runs = { ...current.runs };
+  for (const run of snapshot.runs) {
+    if (isAcceptedRunUpdate(runs[run.id], run)) runs[run.id] = run;
+  }
   const preserveLocalState = current.hasLoadedState;
   const draft = preserveLocalState ? current.draft : snapshot.draft;
   const references = preserveLocalState
@@ -1553,31 +1585,16 @@ export function activeRunForConversation(
   conversation: ChatConversationState | null,
 ): ChatRun | null {
   if (!conversation) return null;
-  return (
-    Object.values(conversation.runs)
-      .filter((run) => run.status === 'running')
-      .sort((left, right) =>
-        compareRunRecency(left, right, conversation.messages),
-      )
-      .at(-1) ?? null
-  );
+  const active = indexRuns(conversation.runs, conversation.messages).active;
+  // A missing send acknowledgement owns the composer until reconciled.
+  // Only offer a retry of Stop once the submission is accounted for.
+  return active?.status === 'unknown' && conversation.pendingSubmission ? null : active;
 }
 
 export function unsettledRunForConversation(
   conversation: ChatConversationState | null,
 ): ChatRun | null {
-  if (!conversation) return null;
-  return (
-    Object.values(conversation.runs)
-      .filter(
-        (run) =>
-          run.status === 'running' || run.status === 'unknown',
-      )
-      .sort((left, right) =>
-        compareRunRecency(left, right, conversation.messages),
-      )
-      .at(-1) ?? null
-  );
+  return conversation ? indexRuns(conversation.runs, conversation.messages).unsettled : null;
 }
 
 export function chatReferenceKey(reference: ChatReference): string {

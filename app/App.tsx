@@ -343,18 +343,20 @@ export default function App({
     new Map<string, ExternalReadFailure>(),
   );
   const externalFailureNoticeRef = useRef(false);
-  const syncFailureNoticeRef = useRef(false);
+  const syncFailureNoticeRef = useRef<string | undefined>(undefined);
   const settingsInitialLoadRef = useRef<{
     capability: SettingsCapabilityGroup;
     promise: Promise<ServiceResult<SettingsSnapshot>>;
   } | null>(null);
   const pasteInFlightRef = useRef(new Set<string>());
   const inFlightReadsRef = useRef(new Map<string, Promise<void>>());
+  const openingChanges = useRef(new Set<string>());
+  const requestedRevisions = useRef(new Map<string, number>());
   const documentCloseEpochRef = useRef(new Map<string, number>());
   const documentInstanceRef = useRef(0);
   const kindHydrationRef = useRef(new Map<string, Promise<void>>());
   const htmlPreviewGenerationRef = useRef(new Map<string, number>());
-  const htmlPreviewInFlightRef = useRef(new Set<string>());
+  const htmlPreviewSequence = useRef(0);
   const htmlPreviewHandlesRef = useRef(
     new Map<
       string,
@@ -458,6 +460,7 @@ export default function App({
   );
   const workspaceHydratedRef = useRef(new Set<string>());
   const workspaceBlockedRef = useRef(new Set<string>());
+  const workspaceRescueRef = useRef(new Set<string>());
   const workspaceRevisionRef = useRef(new Map<string, number>());
   const workspaceSaveTimersRef = useRef(new Map<string, number>());
   const workspaceMaxTimersRef = useRef(new Map<string, number>());
@@ -571,12 +574,12 @@ export default function App({
       onAction?: () => void;
       persistent?: boolean;
       externalFailure?: boolean;
-      syncFailure?: boolean;
+      syncFailureProject?: string;
     } = {},
   ) {
     window.clearTimeout(noticeTimerRef.current ?? undefined);
     externalFailureNoticeRef.current = Boolean(options.externalFailure);
-    syncFailureNoticeRef.current = Boolean(options.syncFailure);
+    syncFailureNoticeRef.current = options.syncFailureProject;
     setNotice({
       message,
       tone,
@@ -598,7 +601,7 @@ export default function App({
     window.clearTimeout(noticeTimerRef.current ?? undefined);
     noticeTimerRef.current = null;
     externalFailureNoticeRef.current = false;
-    syncFailureNoticeRef.current = false;
+    syncFailureNoticeRef.current = undefined;
     setNotice(null);
   }
 
@@ -658,16 +661,8 @@ export default function App({
     projectId: string,
     options: WorkspaceSaveOptions = {},
   ): Promise<string | null> {
-    if (
-      !workspaceCapabilities ||
-      !workspaceHydratedRef.current.has(projectId) ||
-      workspaceBlockedRef.current.has(projectId)
-    ) {
-      return Promise.resolve(
-        workspaceBlockedRef.current.has(projectId)
-          ? '项目工作区恢复失败，原记录已保护，无法提交新的最终状态。'
-          : null,
-      );
+    if (!workspaceCapabilities || !workspaceHydratedRef.current.has(projectId)) {
+      return Promise.resolve(null);
     }
     const previous =
       workspaceSaveQueuesRef.current.get(projectId) ??
@@ -678,8 +673,7 @@ export default function App({
         if (
           !workspaceCapabilities ||
           !mountedRef.current ||
-          !workspaceHydratedRef.current.has(projectId) ||
-          workspaceBlockedRef.current.has(projectId)
+          !workspaceHydratedRef.current.has(projectId)
         ) {
           return null;
         }
@@ -696,18 +690,25 @@ export default function App({
           workspaceSnapshotFromSession(sourceSession, {
             includeDrafts: options.includeDrafts !== false,
           });
+        const recoveryOnly = workspaceBlockedRef.current.has(projectId);
+        const hasEdits = snapshot.tabs.some(tab => Boolean(tab.draft));
+        // Never erase a previous recovery session we could not read.
+        if (recoveryOnly && !hasEdits && !workspaceRescueRef.current.has(projectId)) return null;
         const expectedRevision =
           workspaceRevisionRef.current.get(projectId) ?? 0;
         const result = await safely(
           () =>
             workspaceCapabilities!.saveProjectWorkspace({
               projectId,
+              ...(recoveryOnly ? { recoveryOnly } : {}),
               snapshot,
               expectedRevision,
             }),
           '工作区状态保存失败。',
         );
         if (result.status === 'success') {
+          if (recoveryOnly && hasEdits) workspaceRescueRef.current.add(projectId);
+          else workspaceRescueRef.current.delete(projectId);
           workspaceRevisionRef.current.set(
             projectId,
             result.value.revision,
@@ -733,8 +734,7 @@ export default function App({
   function scheduleProjectWorkspaceSave(projectId: string) {
     if (
       !workspaceCapabilities ||
-      !workspaceHydratedRef.current.has(projectId) ||
-      workspaceBlockedRef.current.has(projectId)
+      !workspaceHydratedRef.current.has(projectId)
     ) {
       return;
     }
@@ -769,12 +769,12 @@ export default function App({
 
   function retryProjectFileSync(projectId: string): void {
     void flushProjectFileSync(projectId).then((error) => {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || syncFailureNoticeRef.current !== projectId) return;
       if (error) {
         showNotice(`项目文件同步仍然失败：${error}`, 'error', {
           persistent: true,
           actionLabel: '重试同步',
-          syncFailure: true,
+          syncFailureProject: projectId,
           onAction: () => retryProjectFileSync(projectId),
         });
       } else {
@@ -810,10 +810,16 @@ export default function App({
   }
 
   function enqueueLayoutSave(): Promise<string | null> {
-    if (layoutBlockedRef.current) {
-      return Promise.resolve(
-        '全局布局恢复失败，原记录已保护，无法提交新的最终状态。',
-      );
+    if (layoutBlockedRef.current && workspaceCapabilities) {
+      // A failed layout read must not replace the stored layout with defaults.
+      return safely(() => workspaceCapabilities.loadLayout(), '布局恢复失败。').then(result => {
+        if (result.status === 'success') {
+          layoutRevisionRef.current = result.value.revision;
+          layoutBlockedRef.current = false;
+          if (result.value.snapshot) dispatchLayout({ type: 'restore-layout', snapshot: result.value.snapshot });
+        }
+        return null;
+      });
     }
     if (
       !workspaceCapabilities ||
@@ -2684,15 +2690,16 @@ export default function App({
     return normalizeAssetPath(parts.join('\\'));
   }
 
-  function markdownReferencesAsset(
-    document: OpenDocument,
-    assetPath: string,
-  ): boolean {
-    const target = normalizeAssetPath(assetPath);
-    return markdownImageSources(document.content).some(
-      (source) =>
-        resolveMarkdownAssetPath(document.path, source) === target,
-    );
+  const markdownAssets = useRef(new WeakMap<OpenDocument, Set<string>>());
+  function markdownReferencesAsset(document: OpenDocument, assetPath: string) {
+    let sources = markdownAssets.current.get(document);
+    if (!sources) {
+      sources = new Set(markdownImageSources(document.content)
+        .map(source => resolveMarkdownAssetPath(document.path, source))
+        .filter((value): value is string => value !== null));
+      markdownAssets.current.set(document, sources);
+    }
+    return sources.has(normalizeAssetPath(assetPath));
   }
 
   function handleProjectTreeUpdate(update: ProjectTreeUpdate) {
@@ -2714,7 +2721,10 @@ export default function App({
         deletedFileIdentities: update.deletedFileIdentities,
       },
     });
-    const changed = new Set(update.changedFileIdentities);
+    for (const identity of update.changedFileIdentities) {
+      const key = documentKey(update.projectId, identity);
+      if (inFlightReadsRef.current.has(key)) openingChanges.current.add(key);
+    }
     for (const identity of update.deletedFileIdentities) {
       removeExternalFailure(externalReadKey(update.projectId, identity));
     }
@@ -2764,25 +2774,25 @@ export default function App({
         });
       }
     }
-    if (changed.size === 0) return;
-    for (const document of projectSession.tabs) {
-      if (
-        !changed.has(document.identity) ||
-        document.dirty ||
-        (document.viewerKind !== 'text' &&
-          document.viewerKind !== 'markdown' &&
-          document.viewerKind !== 'csv')
-      ) {
-        continue;
-      }
-      scheduleExternalRead(
-        update.projectId,
-        document.identity,
-        document.instanceId,
-        0,
-      );
-    }
   }
+
+  // File notifications can precede the opening read or arrive during an
+  // edit. Consume each revision once when the actual tab is ready and clean.
+  useEffect(() => {
+    const next = new Map<string, number>();
+    for (const [projectId, current] of Object.entries(data.sessions)) {
+      for (const tab of current.tabs) {
+        if (!tab.externalUpdate || tab.dirty || tab.missing || !isTextContentViewer(tab.viewerKind)) continue;
+        next.set(tab.instanceId, tab.externalRevision);
+        if (requestedRevisions.current.get(tab.instanceId) !== tab.externalRevision) {
+          scheduleExternalRead(projectId, tab.identity, tab.instanceId, 0);
+        }
+      }
+    }
+    requestedRevisions.current = next;
+    // Retrying a failed read is handled by its existing timer or manual action.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data.sessions]);
 
   function externalReadKey(projectId: string, identity: string): string {
     return `${projectId}\u0000${identity}`;
@@ -2877,6 +2887,8 @@ export default function App({
     // scheduled. A save (or any other file-version change) while it is in
     // flight makes that result older than the already-confirmed state; dirty
     // alone is not enough because a successful save clears dirty.
+    const logVersion = /\.log$/i.test(before.name) && before.content === before.savedContent
+      ? before.version : undefined;
     const readSnapshot = {
       content: before.content,
       savedContent: before.savedContent,
@@ -2889,6 +2901,7 @@ export default function App({
           capabilities!.readFile({
             projectId,
             fileIdentity: identity,
+            ...(logVersion ? { baseVersion: logVersion } : {}),
           }),
         '读取外部更新的文件失败。',
       );
@@ -2900,6 +2913,7 @@ export default function App({
         return;
       }
       if (
+        latest.externalRevision !== before.externalRevision ||
         latest.content !== readSnapshot.content ||
         latest.savedContent !== readSnapshot.savedContent ||
         latest.version !== readSnapshot.version ||
@@ -2926,13 +2940,14 @@ export default function App({
             result.value.version,
           );
         }
-        dispatchData({
+        const applyContent = {
           type: 'session',
           projectId,
           action: {
             type: 'apply-external-content',
             identity,
             instanceId,
+            ...(result.value.appendToVersion ? { appendToVersion: result.value.appendToVersion } : {}),
             content: result.value.content,
             ...(result.value.version !== undefined
               ? { version: result.value.version }
@@ -2944,7 +2959,12 @@ export default function App({
               ? { newline: result.value.newline }
               : {}),
           },
-        });
+        } as const;
+        // Another file notification can arrive before React commits this read.
+        // Advance the baseline immediately along with the saved version so
+        // the next read cannot be discarded as stale after that commit.
+        dataRef.current = appDataReducer(dataRef.current, applyContent);
+        dispatchData(applyContent);
         return;
       }
       const nextAttempt = attempt + 1;
@@ -2982,6 +3002,14 @@ export default function App({
     activateChatConversation(notice.projectId, notice.conversationId);
   }
 
+  function closeProjectSession(projectId: string) {
+    for (const key of htmlPreviewGenerationRef.current.keys()) {
+      if (!key.startsWith(projectId + '\u0000')) continue;
+      htmlPreviewGenerationRef.current.delete(key);
+    }
+    dispatchData({ type: 'close-project' });
+  }
+
   async function requestHtmlPreview(
     projectId: string,
     identity: string,
@@ -3009,7 +3037,7 @@ export default function App({
       return;
     }
     const key = `${projectId}\u0000${instanceId}`;
-    if (htmlPreviewInFlightRef.current.has(key)) return;
+    if (htmlPreviewGenerationRef.current.has(key)) return;
     const current = dataRef.current.sessions[projectId]?.tabs.find(
       (document) =>
         document.identity === identity &&
@@ -3017,9 +3045,7 @@ export default function App({
     );
     if (!current || current.viewerKind !== 'html') return;
     const hadUrl = refresh && Boolean(current.htmlView.previewUrl);
-    htmlPreviewInFlightRef.current.add(key);
-    const generation =
-      (htmlPreviewGenerationRef.current.get(key) ?? 0) + 1;
+    const generation = ++htmlPreviewSequence.current;
     htmlPreviewGenerationRef.current.set(key, generation);
     dispatchData({
       type: 'session',
@@ -3082,21 +3108,12 @@ export default function App({
               previewHandle: result.value.handle ?? null,
               previewRevision:
                 latest.htmlView.previewRevision + 1,
-              status: 'ready',
+              status: 'loading',
               error: '',
               refreshLoading: false,
               refreshError: '',
               generation,
             },
-          },
-        });
-        dispatchData({
-          type: 'session',
-          projectId,
-          action: {
-            type: 'clear-external-update',
-            identity,
-            instanceId,
           },
         });
         return;
@@ -3144,7 +3161,9 @@ export default function App({
         });
       }
     } finally {
-      htmlPreviewInFlightRef.current.delete(key);
+      if (htmlPreviewGenerationRef.current.get(key) === generation) {
+        htmlPreviewGenerationRef.current.delete(key);
+      }
     }
   }
 
@@ -3239,6 +3258,8 @@ export default function App({
     )) {
       for (const document of projectSession.tabs) {
         if (
+          projectId === data.currentProjectId &&
+          projectSession.activeIdentity === document.identity &&
           document.viewerKind === 'html' &&
           document.htmlView.status === 'idle'
         ) {
@@ -3253,7 +3274,7 @@ export default function App({
     }
     // HTML documents request their preview entry on first encounter.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data.sessions]);
+  }, [data.sessions, data.currentProjectId]);
 
   useEffect(() => {
     const next = new Map<
@@ -3439,66 +3460,71 @@ export default function App({
 
   useEffect(() => {
     const projectId = data.currentProjectId;
-    if (!projectId || !capabilities?.flushProjectSync) return;
+    if (!capabilities) return;
     let stopped = false;
     let running = false;
     let timer: number | undefined;
     const reconcile = async () => {
-      if (stopped || running) return;
+      if (!projectId || !capabilities?.flushProjectSync || stopped || running) return;
       running = true;
       if (timer !== undefined) window.clearTimeout(timer);
       try {
         // Reuse the existing bounded scanner and its update/failure events.
         const result = await safely(
-          () => capabilities!.flushProjectSync!({ projectId }),
+          () => capabilities.flushProjectSync!({ projectId }),
           '项目文件同步失败。',
         );
         if (!stopped && result.status === 'error') {
           showNotice(`项目文件同步失败：${result.message}`, 'error', {
             persistent: true,
             actionLabel: '重试同步',
-            syncFailure: true,
+            syncFailureProject: projectId,
             onAction: () => retryProjectFileSync(projectId),
           });
-        } else if (!stopped && syncFailureNoticeRef.current) {
+        } else if (!stopped && syncFailureNoticeRef.current === projectId) {
           // A missing directory now resolves without a scan. Clear the old
           // failure prompt instead of leaving it below the workspace.
           dismissNotice();
         }
       } finally {
         running = false;
-        if (!stopped) timer = window.setTimeout(() => void reconcile(), 2500);
+        if (!stopped) {
+          const delay = syncFailureNoticeRef.current === projectId ? 5000 : 120000;
+          timer = window.setTimeout(() => void reconcile(), delay);
+        }
       }
     };
-    const onFocus = () => void reconcile();
-    window.addEventListener('focus', onFocus);
-    void reconcile();
-    return () => {
-      stopped = true;
-      if (timer !== undefined) window.clearTimeout(timer);
-      window.removeEventListener('focus', onFocus);
-    };
-    // The lifecycle follows the capability and open project, not render callbacks.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [capabilities, data.currentProjectId]);
-
-  useEffect(() => {
-    if (!capabilities?.subscribeProjectSyncFailures) return;
-    return capabilities.subscribeProjectSyncFailures((failure) => {
-      if (!mountedRef.current || retiredProjectIdsRef.current.has(failure.projectId)) return;
+    const unsubscribe = capabilities.subscribeProjectSyncFailures?.((failure) => {
+      if (stopped || retiredProjectIdsRef.current.has(failure.projectId)) return;
+      // Check again soon after a watcher error, even if the watcher itself
+      // has stopped delivering events. Repeated errors must not defer it.
+      if (!running && failure.projectId === projectId && syncFailureNoticeRef.current !== projectId) {
+        window.clearTimeout(timer);
+        timer = window.setTimeout(() => void reconcile(), 5000);
+      }
       showNotice(
         `项目文件同步失败：${failure.message}`,
         'error',
         {
           persistent: true,
           actionLabel: '重试同步',
-          syncFailure: true,
+          syncFailureProject: failure.projectId,
           onAction: () => retryProjectFileSync(failure.projectId),
         },
       );
     });
+    const onFocus = () => void reconcile();
+    window.addEventListener('focus', onFocus);
+    void reconcile();
+    return () => {
+      stopped = true;
+      unsubscribe?.();
+      window.clearTimeout(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+    // The lifecycle follows the capability and open project, not render callbacks.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [capabilities]);
+  }, [capabilities, data.currentProjectId]);
 
   useEffect(() => {
     if (
@@ -3784,6 +3810,7 @@ export default function App({
     // previous generation may still settle, but it must not open a tab or
     // satisfy a later open request.
     inFlightReadsRef.current.delete(key);
+    openingChanges.current.delete(key);
   }
 
   function sessionForSnapshot(
@@ -3822,7 +3849,7 @@ export default function App({
           (item) =>
             item.project.pathKey === snapshot.project.pathKey,
         );
-    if (existing) {
+    if (existing && !workspaceBlockedRef.current.has(snapshot.project.id)) {
       return {
         session: refreshProjectSession(existing, snapshot),
         revision:
@@ -3889,11 +3916,13 @@ export default function App({
           savedVersions: record.savedVersions,
         },
       );
+      if (record.recoveryOnly) workspaceRescueRef.current.add(snapshot.project.id);
       return {
         session: restored.session,
         revision: record.revision,
-        blocked: false,
+        blocked: Boolean(record.recoveryOnly),
         errors: [
+          ...(record.recoveryOnly ? ['原工作区仍无法读取，已从独立恢复副本恢复编辑。'] : []),
           ...(corruptCount > 0
             ? [
                 `部分工作区状态未能恢复（${corruptCount} 项），原记录和恢复草稿已保留。`,
@@ -3959,6 +3988,7 @@ export default function App({
     workspaceHydratedRef.current.add(projectId);
     if (options.workspaceBlocked) {
       workspaceBlockedRef.current.add(projectId);
+      if (nextSession.tabs.some(tab => tab.dirty)) workspaceRescueRef.current.add(projectId);
     } else {
       workspaceBlockedRef.current.delete(projectId);
     }
@@ -5105,7 +5135,7 @@ export default function App({
         dismissNotice();
         leaveSequenceRef.current += 1;
         setLeave(null);
-        dispatchData({ type: 'close-project' });
+        closeProjectSession(oldProjectId);
         return;
       }
       setLeave((state) =>
@@ -5210,7 +5240,7 @@ export default function App({
       }
       leaveSequenceRef.current += 1;
       setLeave(null);
-      dispatchData({ type: 'close-project' });
+      closeProjectSession(oldProjectId);
       return;
     }
 
@@ -6023,6 +6053,16 @@ export default function App({
     baseFileIdentity?: string,
     fragment?: string,
   ) {
+    if (fragment === undefined && href.includes('#')) {
+      const hash = href.indexOf('#');
+      try {
+        fragment = decodeURIComponent(href.slice(hash + 1));
+      } catch {
+        showNotice('链接锚点包含无效的 URL 编码。', 'error');
+        return;
+      }
+      href = href.slice(0, hash);
+    }
     const inactiveProjectMessage = baseFileIdentity
       ? '此文档所属的项目已失效或未打开。'
       : '这条回复所属的项目已失效或未打开。';
@@ -6044,6 +6084,11 @@ export default function App({
       showNotice(inactiveProjectMessage, 'error');
     } else if (result.status === 'success') {
       const entry = result.value;
+      if (entry.kind === 'folder') {
+        if (!layoutRef.current.leftVisible) handleTogglePanel('left');
+        dispatchData({ type: 'session', projectId, action: { type: 'reveal-folder', entryId: entry.id } });
+        return;
+      }
       const kind = viewerKindForFileName(entry.name);
       if (fragment && kind !== 'markdown' && kind !== 'html') {
         showNotice('此文件类型不支持锚点。', 'error');
@@ -6058,6 +6103,31 @@ export default function App({
       showNotice(resultMessage(result, '无法打开项目文件链接。'), 'error');
     }
   }
+
+  useEffect(() => {
+    function previewEvent(event: Event) {
+      const { url, failed } = JSON.parse((event as CustomEvent<string>).detail);
+      const target = new URL(url);
+      if (target.protocol !== 'chatfgm-preview:') return;
+      for (const [projectId, session] of Object.entries(dataRef.current.sessions)) {
+        const tab = session.tabs.find(item => item.htmlView.previewHandle === target.hostname);
+        if (!tab) continue;
+        if (failed) {
+          // Missing resources and nested frames must not replace the report.
+          if (tab.htmlView.previewUrl !== target.href.split('#')[0]) return;
+          dispatchData({ type: 'session', projectId, action: {
+            type: 'update-html-view', identity: tab.identity, instanceId: tab.instanceId,
+            patch: { status: 'error', error: '网页读取失败，请重试。', previewUrl: null, previewHandle: null, refreshLoading: false },
+          } });
+        } else if (projectId === dataRef.current.currentProjectId && session.activeIdentity === tab.identity) {
+          void handleOpenProjectFileLink(projectId, target.pathname.slice(1) + target.hash);
+        }
+        return;
+      }
+    }
+    window.addEventListener('chatfgm-preview-event', previewEvent);
+    return () => window.removeEventListener('chatfgm-preview-event', previewEvent);
+  });
 
   async function handleOpenFile(entry: FileTreeEntry, linkProjectId?: string) {
     const current = currentSession(dataRef.current);
@@ -6159,6 +6229,7 @@ export default function App({
             }
           : {},
       );
+      if (openingChanges.current.has(key)) document.externalUpdate = true;
       if (result.value.version) {
         saveVersionsRef.current.set(
           documentKey(projectId, identity),
@@ -6178,6 +6249,7 @@ export default function App({
     } finally {
       if (inFlightReadsRef.current.get(key) === request) {
         inFlightReadsRef.current.delete(key);
+        openingChanges.current.delete(key);
       }
     }
   }
@@ -7095,6 +7167,14 @@ export default function App({
     },
     onRetryConversation: (conversationId) => {
       const projectId = currentChatProjectId();
+      if (projectId && chatConversationState(projectId, conversationId)?.loadStatus === 'ready') {
+        void refreshChatConversation(projectId, conversationId).then(result => {
+          if (result?.status === 'error' && currentChatProjectId() === projectId) {
+            showNotice(result.message, 'error');
+          }
+        });
+        return;
+      }
       if (projectId) {
         chatConversationRequestsRef.current.delete(
           `${projectId}\u0000${conversationId}`,
@@ -7210,6 +7290,18 @@ export default function App({
       )}
 
       <HtmlViewerHost
+        onLoaded={(projectId, url) => {
+          const tab = dataRef.current.sessions[projectId]?.tabs.find(item =>
+            item.htmlView.previewUrl === url && item.htmlView.status === 'loading');
+          if (!tab) return;
+          const { identity, instanceId } = tab;
+          dispatchData({ type: 'session', projectId, action: {
+            type: 'update-html-view', identity, instanceId, patch: { status: 'ready' },
+          } });
+          dispatchData({ type: 'session', projectId, action: {
+            type: 'clear-external-update', identity, instanceId,
+          } });
+        }}
         sessions={data.sessions}
         currentProjectId={data.currentProjectId}
       />

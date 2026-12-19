@@ -3,6 +3,7 @@ import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import type { Logger } from '../platform/log';
+import { CHAT_LIMITS } from '../chat/limits';
 
 export class CodexLaunchError extends Error {
   readonly code: string;
@@ -422,6 +423,10 @@ interface PendingRequest {
   method: string;
 }
 
+function isHistoryPage(request: PendingRequest | undefined): boolean {
+  return request?.method === 'thread/turns/list' || request?.method === 'thread/items/list';
+}
+
 export class CodexProtocolError extends Error {
   readonly code: string;
   readonly rpcCode?: number;
@@ -512,6 +517,7 @@ export class CodexAppServerProcess {
   private stderr?: Readable;
   private stdin?: Writable;
   private outputBuffer = '';
+  private outputBytes = 0;
   private stderrBytes = 0;
   private stderrLimitReported = false;
   private nextId = 1;
@@ -1314,28 +1320,36 @@ export class CodexAppServerProcess {
     this.pendingServerRequests.clear();
   }
 
+  private failBufferLimit(): void {
+    const message = 'Codex CLI 单条消息超过限制。';
+    this.failAll(new CodexProtocolError('codex-buffer-limit', message), message);
+  }
+
   private onStdout(chunk: string): void {
-    this.outputBuffer += chunk;
-    if (Buffer.byteLength(this.outputBuffer, 'utf8') > MAX_BUFFER_BYTES) {
-      this.failAll(
-        new CodexProtocolError(
-          'codex-buffer-limit',
-          'Codex CLI 单条消息超过限制。',
-        ),
-        'Codex CLI 单条消息超过限制。',
-      );
-      return;
-    }
-    let newline = this.outputBuffer.indexOf('\n');
-    while (newline >= 0) {
-      const line = this.outputBuffer.slice(0, newline).trim();
-      this.outputBuffer = this.outputBuffer.slice(newline + 1);
-      if (line) this.handleLine(line);
-      newline = this.outputBuffer.indexOf('\n');
+    // Apply limits per JSON line. Count only the new bytes, so a large
+    // history page split across many pipe reads takes linear time.
+    let start = 0;
+    while (start < chunk.length) {
+      const newline = chunk.indexOf('\n', start);
+      const part = newline < 0 ? chunk.slice(start) : chunk.slice(start, newline);
+      this.outputBytes += Buffer.byteLength(part, 'utf8');
+      const large = this.outputBytes > MAX_BUFFER_BYTES;
+      if (large && (this.outputBytes > CHAT_LIMITS.historyJsonBytes + 1024 ||
+          ![...this.pending.values()].some(isHistoryPage))) {
+        return this.failBufferLimit();
+      }
+      this.outputBuffer += part;
+      if (newline < 0) return;
+      const line = this.outputBuffer.trim();
+      this.outputBuffer = '';
+      this.outputBytes = 0;
+      if (line) this.handleLine(line, large);
+      if (this.closed) return;
+      start = newline + 1;
     }
   }
 
-  private handleLine(line: string): void {
+  private handleLine(line: string, large: boolean): void {
     let message: unknown;
     try {
       message = JSON.parse(line);
@@ -1360,9 +1374,12 @@ export class CodexAppServerProcess {
       return;
     }
     const record = message as Record<string, unknown>;
-    if (record.id !== undefined && typeof record.method !== 'string') {
-      const id = Number(record.id);
-      const pending = this.pending.get(id);
+    const response = record.id !== undefined && typeof record.method !== 'string';
+    const id = response ? Number(record.id) : undefined;
+    const pending = id === undefined ? undefined : this.pending.get(id);
+    // Other responses and live events share the pipe while a page is in flight.
+    if (large && !isHistoryPage(pending)) return this.failBufferLimit();
+    if (id !== undefined) {
       if (!pending) return;
       this.pending.delete(id);
       clearTimeout(pending.timer);

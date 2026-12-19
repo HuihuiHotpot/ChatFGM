@@ -3,7 +3,7 @@ import type { ServiceResult } from './capabilities';
 export const WORKSPACE_SNAPSHOT_VERSION = 1 as const;
 export const WORKSPACE_MAX_TABS = 200;
 export const WORKSPACE_MAX_EXPANDED = 5000;
-export const WORKSPACE_MAX_TEXT_BYTES = 32 * 1024 * 1024;
+export const WORKSPACE_MAX_TEXT_BYTES = 128 * 1024 * 1024;
 export const WORKSPACE_MAX_PAYLOAD_BYTES = 64 * 1024 * 1024;
 export const WORKSPACE_MAX_DATASETS = 5000;
 
@@ -76,6 +76,8 @@ export interface WorkspaceDocumentView {
 }
 
 export interface WorkspaceTabDraft {
+  /** Load-only marker for an explicit save newer than this recovery copy. */
+  supersededBy?: string;
   content: string;
   savedContent: string;
   version?: string;
@@ -102,6 +104,7 @@ export interface ProjectWorkspaceSnapshot {
 }
 
 export interface ProjectWorkspaceRecord {
+  recoveryOnly?: boolean;
   snapshot: ProjectWorkspaceSnapshot | null;
   revision: number;
   /** Draft rows that were preserved because their payload is invalid. */
@@ -119,6 +122,7 @@ export interface LoadProjectWorkspaceInput {
 }
 
 export interface SaveProjectWorkspaceInput {
+  recoveryOnly?: boolean;
   projectId: string;
   snapshot: ProjectWorkspaceSnapshot;
   expectedRevision: number;

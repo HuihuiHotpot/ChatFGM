@@ -1,3 +1,4 @@
+import { memo, useLayoutEffect, useMemo, useRef } from 'react';
 import type { Dispatch } from 'react';
 import { PanelLayout } from '../../components/layout/PanelLayout';
 import { ChatPanel } from '../chat/ChatPanel';
@@ -119,6 +120,8 @@ export interface WorkspaceViewProps {
   onViewBackgroundNotice: () => void;
 }
 
+const MemoProjectTree = memo(ProjectTree);
+
 function ProjectsPanel({
   session,
   treeActions,
@@ -126,6 +129,23 @@ function ProjectsPanel({
   session: ProjectSession;
   treeActions: WorkspaceTreeActions;
 }) {
+  const latest = useRef(treeActions);
+  useLayoutEffect(() => { latest.current = treeActions; }, [treeActions]);
+  const allowAdd = Boolean(treeActions.onAddToChat);
+  const actions = useMemo<WorkspaceTreeActions>(() => ({
+    onToggleExpanded: (...args) => latest.current.onToggleExpanded(...args),
+    onSelect: (...args) => latest.current.onSelect(...args),
+    onSetClipboard: (...args) => latest.current.onSetClipboard(...args),
+    onOpenFile: (...args) => latest.current.onOpenFile(...args),
+    onCreateEntry: (...args) => latest.current.onCreateEntry(...args),
+    onRenameEntry: (...args) => latest.current.onRenameEntry(...args),
+    onDeleteEntry: (...args) => latest.current.onDeleteEntry(...args),
+    onPasteEntry: (...args) => latest.current.onPasteEntry(...args),
+    onCopyPath: (...args) => latest.current.onCopyPath(...args),
+    onReveal: (...args) => latest.current.onReveal(...args),
+    onNotice: (...args) => latest.current.onNotice(...args),
+    onAddToChat: allowAdd ? entry => latest.current.onAddToChat?.(entry) : undefined,
+  }), [allowAdd]);
   return (
     <section
       className="panel panel--projects"
@@ -138,7 +158,7 @@ function ProjectsPanel({
         </h2>
       </div>
       <div className="panel-body">
-        <ProjectTree session={session} {...treeActions} />
+        <MemoProjectTree session={session} {...actions} />
       </div>
     </section>
   );

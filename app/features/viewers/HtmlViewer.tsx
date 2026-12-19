@@ -18,7 +18,7 @@ export function HtmlViewer({
     <div
       className="html-view"
       data-viewer-kind="html"
-      data-html-view-mount={ready ? 'true' : undefined}
+      data-html-view-mount={state.previewUrl ? 'true' : undefined}
       data-html-status={state.status}
       aria-busy={
         state.status === 'loading' || state.refreshLoading

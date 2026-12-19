@@ -169,6 +169,20 @@ export function createMainWindow(options: MainWindowOptions): MainWindowHandle {
   window.setContentSize(placement.contentWidth, placement.contentHeight);
 
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.on('will-frame-navigate', event => {
+    if (event.isMainFrame || !event.frame || event.initiator !== event.frame ||
+        !event.url.startsWith('chatfgm-preview://')) return;
+    const target = new URL(event.url);
+    if (!event.frame.url.startsWith('chatfgm-preview://' + target.host + '/')) return;
+    if (!/\.(?:h5|hdf5|csv|md|markdown|txt|log|yaml|yml|json)$|\/$/i.test(target.pathname)) return;
+    event.preventDefault();
+    window.webContents.send('chatfgm:preview-event', event.url, false);
+  });
+  window.webContents.on('did-fail-load', (_, code, _reason, url, main) => {
+    if (!main && code !== -3 && url.startsWith('chatfgm-preview://')) {
+      window.webContents.send('chatfgm:preview-event', url, true);
+    }
+  });
   window.webContents.on('will-attach-webview', (event) => {
     event.preventDefault();
   });

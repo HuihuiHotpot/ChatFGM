@@ -517,7 +517,7 @@ export function WorkspaceTabs({
                     </button>
                   </div>
                 ) : null}
-                {activeDocument.viewerKind === 'csv' && !activeDocument.csvView.parseError ? (
+                {activeDocument.viewerKind === 'csv' ? (
                   <span
                     className="csv-meta"
                     title={`按文件原始内容统计：共 ${activeDocument.csvView.rows} 行、${activeDocument.csvView.columns} 列`}

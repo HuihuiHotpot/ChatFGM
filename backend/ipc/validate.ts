@@ -237,6 +237,11 @@ function chatUiState(value: unknown): void {
     fail('ui.scrollTop 必须是非负有限数值。');
   }
   boolean(ui, 'followLatest', 'ui.followLatest');
+  if (ui.readingAnchor !== undefined) {
+    const anchor = record(ui.readingAnchor, 'readingAnchor');
+    text(anchor, 'messageId', '消息标识');
+    if (!Number.isFinite(anchor.offset)) fail('消息偏移量无效。');
+  }
   if (!Array.isArray(ui.expandedRunIds) || ui.expandedRunIds.length > 100) {
     fail('ui.expandedRunIds 必须是有限的数组。');
   }
@@ -297,6 +302,7 @@ export function validateDesktopRequest(
 
     case DESKTOP_IPC_CHANNELS.readFile: {
       const input = projectIdentity(args[0]);
+      if (input.baseVersion !== undefined) text(input, 'baseVersion', '文件版本');
       text(input, 'fileIdentity', 'fileIdentity');
       return;
     }
@@ -490,6 +496,7 @@ export function validateDesktopRequest(
 
     case DESKTOP_IPC_CHANNELS.saveProjectWorkspace: {
       const input = projectIdentity(args[0]);
+      if (input.recoveryOnly !== undefined) boolean(input, 'recoveryOnly', 'recoveryOnly');
       workspaceObject(input, 'snapshot', 'snapshot');
       nonnegativeInteger(input, 'expectedRevision', 'expectedRevision');
       return;

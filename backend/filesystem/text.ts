@@ -12,6 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
+import type { SaveFileInput } from '../ipc/capabilities';
 import type { DecodedText, TextEncoding, TextNewline } from './types';
 import { decodeGb18030, encodeGb18030 } from './gb18030';
 
@@ -29,7 +30,10 @@ export function versionForBytes(
   bytes: Uint8Array,
   stat?: { dev: number; ino: number; size: number; mtimeMs: number; birthtimeMs: number },
 ): string {
-  const hash = createHash('sha256').update(bytes);
+  return finishVersion(createHash('sha256').update(bytes), stat);
+}
+
+function finishVersion(hash: import('node:crypto').Hash, stat?: FileStat): string {
   if (stat) {
     // Content alone cannot distinguish a same-byte external replacement.
     // Include Windows file-object state so an atomic replacement changes the
@@ -67,11 +71,11 @@ function statSnapshot(stat: {
   };
 }
 
-function readAll(descriptor: number, size: number): Buffer {
+function readAll(descriptor: number, size: number, start = 0): Buffer {
   const bytes = Buffer.allocUnsafe(size);
   let offset = 0;
   while (offset < size) {
-    const read = readSync(descriptor, bytes, offset, size - offset, offset);
+    const read = readSync(descriptor, bytes, offset, size - offset, start + offset);
     if (read <= 0) break;
     offset += read;
   }
@@ -88,7 +92,8 @@ function readAll(descriptor: number, size: number): Buffer {
  * same-size in-place rewrite is detected, and still rejects an identity change
  * (the path now points at another file) or a truncation.
  */
-function readFileState(filePath: string): {
+function readFileState(filePath: string, prior?: LogCheckpoint): {
+  base?: LogCheckpoint;
   bytes: Buffer;
   stat: FileStat;
 } {
@@ -120,7 +125,7 @@ function readFileState(filePath: string): {
     );
   }
   try {
-    let last: { bytes: Buffer; stat: FileStat } | null = null;
+    let last: { bytes: Buffer; stat: FileStat; base?: LogCheckpoint } | null = null;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       let before: FileStat;
       try {
@@ -133,8 +138,16 @@ function readFileState(filePath: string): {
         );
       }
       let bytes: Buffer;
+      let base: LogCheckpoint | undefined;
       try {
-        bytes = readAll(descriptor, before.size);
+        if (!attempt && prior && before.size > prior.size &&
+            before.dev === prior.stat.dev && before.ino === prior.stat.ino &&
+            before.birthtimeMs === prior.stat.birthtimeMs &&
+            matchesPrefix(descriptor, prior)) {
+          base = prior;
+        }
+        const start = base?.offset ?? 0;
+        bytes = readAll(descriptor, before.size - start, start);
       } catch (error) {
         throw new TextFileError(
           'file-unreadable',
@@ -164,7 +177,7 @@ function readFileState(filePath: string): {
           '文件在读取期间被截短，已拒绝使用不一致的内容。',
         );
       }
-      last = { bytes, stat: after };
+      last = { bytes, stat: after, base };
       const appended = after.size > before.size;
       const rewritten = !appended && after.mtimeMs !== before.mtimeMs;
       // An append is an expected live-output pattern. A same-size rewrite may
@@ -219,8 +232,8 @@ function decodeUtf16(body: Buffer, littleEndian: boolean): string {
   return swapped.toString('utf16le');
 }
 
-function decodeUtf8Strict(bytes: Uint8Array): string {
-  const decoder = new TextDecoder('utf-8', { fatal: true });
+function decodeUtf8Strict(bytes: Uint8Array, ignoreBOM = false): string {
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM });
   // Streaming mode drops an incomplete trailing sequence. It is shown by the
   // next read once the writer has emitted the remaining bytes.
   return decoder.decode(bytes, { stream: true });
@@ -260,6 +273,8 @@ function encodingLabel(encoding: TextEncoding): string {
  * sequence is incomplete instead of silently dropping those bytes on save.
  */
 export interface DecodeTextOptions {
+  logPrefix?: LogPrefix;
+  baseVersion?: string;
   strictTrailing?: boolean;
 }
 
@@ -295,11 +310,74 @@ function assertCompleteTrailing(
   }
 }
 
+interface LogCheckpoint {
+  path: string;
+  stat: FileStat;
+  size: number;
+  offset: number;
+  version: string;
+  bom: boolean;
+  newline: TextNewline;
+  endsInCR: boolean;
+  hash: import('node:crypto').Hash;
+}
+
+export interface LogPrefix { current?: LogCheckpoint }
+
+// A size increase is not proof of append-only writes. Compare the entire
+// committed prefix in bounded memory, without decoding or sending it again.
+function matchesPrefix(fd: number, prior: LogCheckpoint) {
+  const hash = createHash('sha256');
+  const buffer = Buffer.allocUnsafe(Math.min(prior.offset, 1024 * 1024));
+  for (let pos = 0; pos < prior.offset;) {
+    const n = readSync(fd, buffer, 0, Math.min(buffer.length, prior.offset - pos), pos);
+    if (!n) return false;
+    hash.update(buffer.subarray(0, n));
+    pos += n;
+  }
+  return hash.digest().equals(prior.hash.copy().digest());
+}
+
+function decodeLog(file: string, cache: LogPrefix, bytes: Buffer, stat: FileStat,
+  base?: LogCheckpoint): DecodedText {
+  const start = base?.offset ?? 0;
+  const bom = base?.bom ?? bytes.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]));
+  const skip = !base && bom ? 3 : 0;
+  const content = decodeUtf8Strict(bytes.subarray(skip), true);
+  // An incomplete UTF-8 sequence is part of the version but not visible yet.
+  const end = skip + Buffer.byteLength(content);
+  const hash = (base?.hash.copy() ?? createHash('sha256')).update(bytes.subarray(0, end));
+  const version = finishVersion(hash.copy().update(bytes.subarray(end)), stat);
+  const newline = base?.newline === '\r\n' || (base?.endsInCR && content.startsWith('\n')) ||
+      content.includes('\r\n') ? '\r\n'
+    : base?.newline === '\r' || content.includes('\r') ? '\r' : '\n';
+  const endsInCR = content ? content.endsWith('\r') : !!base?.endsInCR;
+  cache.current = { path: file, stat, size: start + bytes.length, offset: start + end,
+    version, bom, newline, endsInCR, hash };
+  return { content, version, bom, newline, encoding: 'utf-8',
+    ...(base ? { appendToVersion: base.version } : {}) };
+}
+
 export function decodeTextFile(
   filePath: string,
   options: DecodeTextOptions = {},
 ): DecodedText {
-  const { bytes, stat } = readFileState(filePath);
+  const cache = options.strictTrailing ? undefined : options.logPrefix;
+  const prior = cache?.current;
+  const { bytes, stat, base } = readFileState(filePath,
+    prior?.path === filePath && options.baseVersion === prior.version ? prior : undefined);
+  if (cache) {
+    cache.current = undefined;
+    if ((base || bytes.length >= 256 * 1024) && !bytes.includes(0) &&
+        (base || !looksLikeUtf16Bom(bytes))) {
+      try {
+        return decodeLog(filePath, cache, bytes, stat, base);
+      } catch {
+        // A different encoding must be detected from the entire file.
+      }
+    }
+    if (base) return decodeTextFile(filePath);
+  }
   const utf16 = looksLikeUtf16Bom(bytes);
   if (utf16) {
     const body = bytes.subarray(2);
@@ -497,3 +575,33 @@ export function currentVersion(filePath: string): string {
 
 /** Historical name kept for archived diagnostics and older imports. */
 export const decodeUtf8File = decodeTextFile;
+
+export function saveDocument(file: string, input: SaveFileInput) {
+  const decoded = decodeTextFile(file, { strictTrailing: true });
+  if (decoded.version !== input.expectedVersion) {
+    return { conflict: decoded.version, duringWrite: false };
+  }
+  const bytes = encodeText(input.content, {
+    encoding: decoded.encoding,
+    bom: decoded.encoding === 'utf-8' ? (input.bom ?? decoded.bom) : decoded.bom,
+    newline: input.newline ?? decoded.newline,
+  });
+  const before = currentVersion(file);
+  if (before !== input.expectedVersion) return { conflict: before, duringWrite: true };
+  writeFileAtomically(file, bytes);
+  return { version: currentVersion(file) };
+}
+
+export function createDocumentFile(file: string, content: string) {
+  const bytes = encodeText(content, { encoding: 'utf-8', bom: false, newline: '\n' });
+  const descriptor = openSync(file, 'wx');
+  try {
+    writeFileSync(descriptor, bytes);
+  } catch (error) {
+    closeSync(descriptor);
+    rmSync(file, { force: true });
+    throw error;
+  }
+  closeSync(descriptor);
+  return currentVersion(file);
+}
