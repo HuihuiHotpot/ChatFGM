@@ -15,6 +15,8 @@ export type TextNewline = '\n' | '\r\n' | '\r';
 export type TextEncoding = 'utf-8' | 'utf-16le' | 'utf-16be' | 'gb18030';
 
 export interface DecodedText {
+  /** Only for a verified log append. content then holds the suffix. */
+  appendToVersion?: string;
   content: string;
   version: string;
   bom: boolean;

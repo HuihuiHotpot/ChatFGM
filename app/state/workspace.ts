@@ -110,6 +110,8 @@ export interface OpenDocument {
   externalUpdate: boolean;
   /** Bumped for viewers that must re-read the same identity. */
   externalRevision: number;
+  /** Transient suffix for the mounted editor. Snapshots always use full content. */
+  logAppend?: { from: string; suffix: string };
   textView: TextViewState;
   markdownView: MarkdownModeState;
   imageView: ImageViewState;
@@ -129,6 +131,7 @@ export interface ProjectSession {
   tree: readonly FileTreeEntry[];
   expanded: Record<string, boolean>;
   selectedId: string | null;
+  revealRequest?: { id: string };
   tabs: OpenDocument[];
   activeIdentity: string | null;
   clipboard: TreeClipboard | null;
@@ -136,6 +139,7 @@ export interface ProjectSession {
 }
 
 export type SessionAction =
+  | { type: 'reveal-folder'; entryId: string }
   | { type: 'toggle-expanded'; entryId: string }
   | { type: 'select'; entryId: string | null }
   | { type: 'set-clipboard'; clipboard: TreeClipboard | null }
@@ -227,6 +231,7 @@ export type SessionAction =
     }
   | {
       type: 'apply-external-content';
+      appendToVersion?: string;
       identity: string;
       instanceId: string;
       content: string;
@@ -347,52 +352,40 @@ export function activeDocument(
   );
 }
 
-export function findEntry(
-  entries: readonly FileTreeEntry[],
-  entryId: string,
-): FileTreeEntry | null {
-  for (const entry of entries) {
-    if (entry.id === entryId) return entry;
-    if (entry.children) {
-      const found = findEntry(entry.children, entryId);
-      if (found) return found;
+type TreeIndex = {
+  byId: Map<string, FileTreeEntry>;
+  byPath: Map<string, FileTreeEntry>;
+  files: Map<string, FileTreeEntry>;
+};
+const treeIndexes = new WeakMap<readonly FileTreeEntry[], TreeIndex>();
+
+function indexTree(entries: readonly FileTreeEntry[]) {
+  const cached = treeIndexes.get(entries);
+  if (cached) return cached;
+  const index: TreeIndex = { byId: new Map(), byPath: new Map(), files: new Map() };
+  function visit(list: readonly FileTreeEntry[]) {
+    for (const entry of list) {
+      index.byId.set(entry.id, entry);
+      index.byPath.set(entry.path.toLowerCase(), entry);
+      if (entry.kind === 'file' && entry.fileIdentity) index.files.set(entry.fileIdentity, entry);
+      if (entry.children) visit(entry.children);
     }
   }
-  return null;
+  visit(entries);
+  treeIndexes.set(entries, index);
+  return index;
 }
 
-export function findEntryByPath(
-  entries: readonly FileTreeEntry[],
-  path: string,
-): FileTreeEntry | null {
-  const key = path.toLowerCase();
-  for (const entry of entries) {
-    if (entry.path.toLowerCase() === key) return entry;
-    if (entry.children) {
-      const found = findEntryByPath(entry.children, path);
-      if (found) return found;
-    }
-  }
-  return null;
+export function findEntry(entries: readonly FileTreeEntry[], entryId: string): FileTreeEntry | null {
+  return indexTree(entries).byId.get(entryId) ?? null;
 }
 
-export function findFileByIdentity(
-  entries: readonly FileTreeEntry[],
-  identity: string,
-): FileTreeEntry | null {
-  for (const entry of entries) {
-    if (
-      entry.kind === 'file' &&
-      entry.fileIdentity === identity
-    ) {
-      return entry;
-    }
-    if (entry.children) {
-      const found = findFileByIdentity(entry.children, identity);
-      if (found) return found;
-    }
-  }
-  return null;
+export function findEntryByPath(entries: readonly FileTreeEntry[], path: string): FileTreeEntry | null {
+  return indexTree(entries).byPath.get(path.toLowerCase()) ?? null;
+}
+
+export function findFileByIdentity(entries: readonly FileTreeEntry[], identity: string): FileTreeEntry | null {
+  return indexTree(entries).files.get(identity) ?? null;
 }
 
 export function fileEntriesUnder(
@@ -719,6 +712,13 @@ export function sessionReducer(
   action: SessionAction,
 ): ProjectSession {
   switch (action.type) {
+    case 'reveal-folder': {
+      const ids = entryPathIds(session.tree, action.entryId);
+      if (!ids) return session;
+      const expanded = { ...session.expanded };
+      for (const id of ids) expanded[id] = true;
+      return { ...session, selectedId: action.entryId, expanded, revealRequest: { id: action.entryId } };
+    }
     case 'toggle-expanded':
       return {
         ...session,
@@ -788,10 +788,16 @@ export function sessionReducer(
     case 'update-document-content': {
       const tabs = session.tabs.map((document) => {
         if (document.identity !== action.identity) return document;
+        // Undo in a textarea returns LF even for CRLF files. Restore the
+        // original buffer when it matches, including its disk line endings.
+        const saved = document.savedContent;
+        const content = document.newline !== '\n' && saved.replace(/\r\n?/g, '\n') === action.content
+          ? saved : action.content;
         return {
           ...document,
-          content: action.content,
-          dirty: action.content !== document.savedContent,
+          content,
+          logAppend: undefined,
+          dirty: content !== document.savedContent,
         };
       });
       return { ...session, tabs };
@@ -1029,10 +1035,14 @@ export function sessionReducer(
           ) {
             return document;
           }
+          if (action.appendToVersion && document.version !== action.appendToVersion) return document;
+          const content = action.appendToVersion ? document.content + action.content : action.content;
           return {
             ...document,
-            content: action.content,
-            savedContent: action.content,
+            content,
+            savedContent: content,
+            logAppend: action.appendToVersion
+              ? { from: action.appendToVersion, suffix: action.content } : undefined,
             contentLoaded: true,
             dirty: false,
             missing: false,

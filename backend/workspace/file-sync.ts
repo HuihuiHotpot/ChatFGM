@@ -1,3 +1,4 @@
+import { watch, type FSWatcher } from 'node:fs';
 import { createHash } from 'node:crypto';
 import type {
   ProjectAvailability,
@@ -23,6 +24,10 @@ interface SyncWaiter {
 }
 
 interface SyncState {
+  watcher?: FSWatcher;
+  watchExpiry?: NodeJS.Timeout;
+  pollUntil?: number;
+  changes: Set<string>;
   timer: NodeJS.Timeout | null;
   running: boolean;
   dirty: boolean;
@@ -78,6 +83,10 @@ export class ProjectFileSyncService {
     if (!this.projectService.isProjectCurrent(projectId)) return;
     if (this.isDirectoryMissing(projectId)) return;
     const state = this.state(projectId);
+    if (state.watcher) {
+      state.watchExpiry?.refresh();
+      return;
+    }
     if (state.running) {
       state.dirty = true;
       return;
@@ -157,6 +166,8 @@ export class ProjectFileSyncService {
     if (!state) return;
     if (state.timer) clearTimeout(state.timer);
     for (const waiter of state.waiters.splice(0)) waiter.resolve();
+    clearTimeout(state.watchExpiry);
+    state.watcher?.close();
     this.states.delete(projectId);
   }
 
@@ -165,6 +176,8 @@ export class ProjectFileSyncService {
     this.disposed = true;
     for (const state of this.states.values()) {
       if (state.timer) clearTimeout(state.timer);
+      clearTimeout(state.watchExpiry);
+      state.watcher?.close();
       state.timer = null;
       const waiters = state.waiters.splice(0);
       const error = new Error('文件同步服务已停止，最终同步未完成。');
@@ -180,6 +193,7 @@ export class ProjectFileSyncService {
     if (!state) {
       state = {
         timer: null,
+        changes: new Set(),
         running: false,
         dirty: false,
         waiters: [],
@@ -247,6 +261,7 @@ export class ProjectFileSyncService {
     state.running = true;
     state.dirty = false;
     const scanStartedAt = state.requestSequence;
+    if (state.waiters.length) state.pollUntil = Date.now() + 5 * 60_000;
     let failure: Error | null = null;
     try {
       const availability = this.readAvailability(projectId);
@@ -260,7 +275,46 @@ export class ProjectFileSyncService {
           availability.message ?? '项目目录暂时无法读取，请稍后重试。',
         );
       }
-      const result = await this.projectService.rescanProject(projectId);
+      if (!state.watcher && this.projectService.getProjectRoot) {
+        try {
+          const watcher = watch(this.projectService.getProjectRoot(projectId),
+            { recursive: true, persistent: false }, (_, name) => {
+              if (this.states.get(projectId) !== state) return;
+              state.changes.add(name || '');
+              if (!state.timer) {
+                state.timer = setTimeout(() => {
+                  state.timer = null;
+                  if (state.running) state.dirty = true;
+                  else void this.run(projectId);
+                }, COALESCE_MS);
+              }
+            });
+          state.watcher = watcher;
+          // Active projects reconcile every two minutes. Retire idle watches
+          // after switching away, including projects with noisy output folders.
+          state.watchExpiry = setTimeout(() => {
+            watcher.close();
+            state.watcher = undefined;
+            state.changes.clear();
+          }, 5 * 60_000);
+          state.watchExpiry.unref();
+          watcher.on('error', () => {
+            if (state.watcher !== watcher || this.states.get(projectId) !== state) return;
+            clearTimeout(state.watchExpiry);
+            watcher.close();
+            state.watcher = undefined;
+            state.changes.add('');
+            this.schedule(projectId);
+          });
+        } catch {
+          // Network drives may not support recursive notifications.
+        }
+      }
+      if (state.watcher && state.waiters.length) state.watchExpiry?.refresh();
+      const changes = !state.waiters.length && state.changes.size && !state.changes.has('')
+        ? [...state.changes] : undefined;
+      state.changes.clear();
+      const result = await this.projectService.rescanProject(projectId, changes);
       if (this.states.get(projectId) !== state || !this.projectService.isProjectCurrent(projectId)) return;
       const hash = treeHash(result.snapshot.tree);
       // The first scan establishes the baseline and is also published so a
@@ -307,6 +361,16 @@ export class ProjectFileSyncService {
         !this.disposed && this.states.get(projectId) === state &&
         (state.waiters.length > 0 || state.dirty);
       state.dirty = false;
+      // Only poll when the platform cannot watch this directory. Explicit
+      // reconciliations renew the lease while the project is active.
+      if (!needFollowUp && !state.watcher && !state.timer && !this.disposed &&
+          this.states.get(projectId) === state && (state.pollUntil ?? 0) > Date.now()) {
+        state.timer = setTimeout(() => {
+          state.timer = null;
+          void this.run(projectId);
+        }, 2500);
+        state.timer.unref();
+      }
       if (needFollowUp) {
         if (state.timer) clearTimeout(state.timer);
         state.timer = setTimeout(() => {

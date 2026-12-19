@@ -69,6 +69,7 @@ export interface ChatMessageRecord {
   conversationId: string;
   projectId: string;
   role: ChatMessageRole;
+  phase?: 'commentary' | 'final_answer';
   text: string;
   format: ChatMessageFormat;
   order: number;
@@ -201,6 +202,7 @@ interface MessageRow {
   conversation_id: string;
   project_id: string;
   role: ChatMessageRole;
+  phase?: 'commentary' | 'final_answer';
   text: string;
   format: ChatMessageFormat;
   order_index: number;
@@ -380,6 +382,7 @@ function messageFromRow(row: MessageRow): ChatMessageRecord {
     conversationId: row.conversation_id,
     projectId: row.project_id,
     role: row.role,
+    phase: row.phase ?? undefined,
     text: row.text,
     format: row.format,
     order: row.order_index,
@@ -632,6 +635,7 @@ function publicMessage(record: ChatMessageRecord): ChatMessage {
     id: record.id,
     conversationId: record.conversationId,
     role: record.role,
+    phase: record.phase,
     text: record.text,
     format: record.format,
     order: record.order,
@@ -694,6 +698,20 @@ export class ChatStore {
 
   constructor(database: ApplicationDatabase) {
     this.database = database;
+  }
+
+  // History is merged synchronously while the conversation lock is held.
+  // Commit all rows together, then publish the snapshot.
+  private mergingHistory = false;
+  commitHistory(write: () => void): void {
+    this.database.runInTransaction(() => {
+      this.mergingHistory = true;
+      try { write(); } finally { this.mergingHistory = false; }
+    });
+  }
+
+  private writeRow<T>(write: () => T): T {
+    return this.mergingHistory ? write() : this.database.runInTransaction(write);
   }
 
   getProjectState(projectId: string): ChatProjectChatState {
@@ -829,6 +847,38 @@ export class ChatStore {
       .prepare('SELECT * FROM chat_conversations WHERE id = ?')
       .get(conversationId) as ConversationRow | undefined;
     return row ? conversationFromRow(row) : null;
+  }
+
+  listSummaries(projectId: string): ChatConversationSummary[] {
+    // One project-wide query. Do not materialize every welcome message,
+    // tool transcript and attachment just to populate the history menu.
+    const rows = this.database.prepare(
+      `WITH positions AS (
+         SELECT m.run_id, MAX(m.order_index) AS last_order
+         FROM chat_conversations c JOIN chat_messages m ON m.conversation_id = c.id
+         WHERE c.project_id = ? AND m.run_id IS NOT NULL GROUP BY m.run_id
+       )
+       SELECT c.id, c.service_id, c.service_name, c.title, c.updated_at, c.summary_revision,
+              c.draft, c.references_json, latest.id AS run_id, latest.status,
+              (SELECT substr(text, 1, 160) FROM chat_messages WHERE conversation_id = c.id
+               ORDER BY order_index DESC, created_at DESC, id DESC LIMIT 1) AS preview
+       FROM chat_conversations c LEFT JOIN chat_runs latest ON latest.id = (
+         SELECT r.id FROM chat_runs r LEFT JOIN positions p ON p.run_id = r.id
+         WHERE r.conversation_id = c.id
+         ORDER BY COALESCE(r.started_at, r.finished_at, 0) DESC, COALESCE(p.last_order, -1) DESC, r.id DESC LIMIT 1
+       )
+       WHERE c.project_id = ? ORDER BY c.updated_at DESC, c.id`,
+    ).all(projectId, projectId) as unknown as Array<Pick<ConversationRow,
+      'id' | 'service_id' | 'service_name' | 'title' | 'updated_at' | 'summary_revision' | 'draft' | 'references_json'
+    > & { run_id: string | null; status: ChatRunStatus | null; preview: string | null }>;
+    return rows.map(row => ({
+      id: row.id, projectId, serviceId: row.service_id,
+      ...(row.service_name ? { serviceName: row.service_name } : {}),
+      title: row.title, updatedAt: Date.parse(row.updated_at), revision: row.summary_revision,
+      status: row.status ?? 'idle', activeRunId: row.status === 'running' ? row.run_id : null,
+      ...(row.preview !== null ? { messagePreview: row.preview.slice(0, 160) } : {}),
+      hasDraft: row.draft.trim().length > 0 || parseJson<ChatReference[]>(row.references_json, '对话引用').length > 0,
+    }));
   }
 
   listConversations(projectId: string): ChatConversationRecord[] {
@@ -1014,7 +1064,7 @@ export class ChatStore {
     record: ChatMessageRecord,
     touchConversation = true,
   ): boolean {
-    return this.database.runInTransaction(() => {
+    return this.writeRow(() => {
       const existing = this.database
         .prepare(
           'SELECT revision FROM chat_messages WHERE id = ?',
@@ -1027,9 +1077,10 @@ export class ChatStore {
           `INSERT INTO chat_messages (
              id, conversation_id, project_id, role, text, format,
              order_index, created_at, revision, references_json, run_id,
-             turn_id, item_id, submission_id
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             turn_id, item_id, submission_id, phase
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
+             phase = COALESCE(excluded.phase, chat_messages.phase),
              text = excluded.text,
              format = excluded.format,
              order_index = excluded.order_index,
@@ -1055,6 +1106,7 @@ export class ChatStore {
           record.turnId,
           record.itemId,
           record.submissionId,
+          record.phase ?? null,
         );
       if (touchConversation) this.touchConversation(record.conversationId);
       return true;
@@ -1252,7 +1304,7 @@ export class ChatStore {
   }
 
   upsertRun(record: ChatRunRecord, touchConversation = true): boolean {
-    return this.database.runInTransaction(() => {
+    return this.writeRow(() => {
       const existing = this.database
         .prepare('SELECT revision, status FROM chat_runs WHERE id = ?')
         .get(record.id) as
@@ -1368,6 +1420,20 @@ export class ChatStore {
       )
       .get(submissionId) as SubmissionRow | undefined;
     return row ? submissionFromRow(row) : null;
+  }
+
+  confirmedHistory(conversationId: string) {
+    const rows = this.database.prepare(
+      `SELECT r.id, r.status, m.order_index AS position
+       FROM chat_runs r
+       LEFT JOIN chat_submissions s ON s.conversation_id = r.conversation_id AND s.submission_id = r.submission_id
+       JOIN chat_messages m ON m.id = COALESCE(s.user_message_id, 'user:' || r.id)
+         AND m.conversation_id = r.conversation_id AND m.turn_id = r.id
+       WHERE r.conversation_id = ? AND r.status IN ('completed','stopped','failed')
+         AND ((s.stage = 'finished' AND s.verification = 'history-confirmed')
+              OR (s.submission_id IS NULL AND r.submission_id = 'history:' || r.id))`,
+    ).all(conversationId) as unknown as Array<{ id: string; status: ChatRunStatus; position: number }>;
+    return new Map(rows.map(row => [row.id, row]));
   }
 
   listPendingSubmissions(
@@ -1557,7 +1623,7 @@ export class ChatStore {
     conversationId: string,
     input: SendChatMessageInput,
   ): boolean {
-    return this.database.runInTransaction(() => {
+    return this.writeRow(() => {
       const current = this.getConversationById(conversationId);
       if (!current) return false;
       const matches =

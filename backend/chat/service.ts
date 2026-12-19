@@ -336,6 +336,7 @@ class PreSendError extends Error {
 }
 
 interface InFlightSubmission {
+  execution?: ChatRunExecution;
   conversationId: string;
   projectId: string;
   submissionId: string;
@@ -362,6 +363,7 @@ interface LiveMessageState {
 }
 
 interface HistoryTurn {
+  cached?: boolean;
   id: string;
   status: string;
   startedAt: number | null;
@@ -534,6 +536,7 @@ function validateUi(ui: ChatConversationUiState): ChatConversationUiState {
     : [];
   return {
     scrollTop,
+    ...(ui.followLatest === false && ui.readingAnchor ? { readingAnchor: ui.readingAnchor } : {}),
     followLatest: ui.followLatest !== false,
     expandedRunIds,
   };
@@ -1117,7 +1120,7 @@ export class ChatService implements ChatSettingsGuard {
     refresh?: boolean;
   }): Promise<ChatCapabilityContext> {
     const contextRequestId = this.nextContextRequestId();
-    return this.runtime.getContext(input).then((context) => {
+    const publish = (context: ChatCapabilityContext) => {
       const versioned: ChatCapabilityContext = {
         ...context,
         contextRequestId,
@@ -1137,15 +1140,15 @@ export class ChatService implements ChatSettingsGuard {
         }
       }
       return versioned;
-    });
+    };
+    return this.runtime.getContext(input, publish).then(publish);
   }
 
   async listConversations(
     input: ListChatConversationsInput,
   ): Promise<readonly ChatConversationSummary[]> {
     this.assertProject(input.projectId);
-    const records = this.store.listConversations(input.projectId);
-    return records.slice(0, 100).map((record) => this.store.summary(record));
+    return this.store.listSummaries(input.projectId);
   }
 
   async createConversation(
@@ -1274,12 +1277,8 @@ export class ChatService implements ChatSettingsGuard {
     // An active app-server turn owns the writer; querying it can interrupt the
     // turn and would race the streamed UI state. The local snapshot is
     // authoritative until the terminal event arrives.
-    if (
-      this.inFlight.has(conversation.id) ||
-      this.store
-        .listRuns(conversation.id)
-        .some((run) => run.status === 'running')
-    ) {
+    const localRuns = this.store.listRuns(conversation.id);
+    if (this.inFlight.has(conversation.id) || localRuns.some(run => run.status === 'running')) {
       return this.snapshot(conversation);
     }
     try {
@@ -1288,10 +1287,34 @@ export class ChatService implements ChatSettingsGuard {
         async () => {
           const connection = await this.ensureHistoryConnection(conversation);
           await this.verifyAccount(connection, conversation);
-          return this.readHistory(connection, conversation.threadId!);
+          return this.readHistory(connection, conversation.threadId!, this.store.confirmedHistory(conversation.id));
         },
       );
-      await this.mergeHistory(conversation, history.turns);
+      // A terminal turn is authoritative once any locally owned commands
+      // have ended. Rechecking must never stop a still-running command.
+      const verified = new Set<string>();
+      const unknown = new Map(localRuns.filter(run => run.status === 'unknown').map(run => [run.id, run]));
+      for (const turn of history.turns) {
+        const run = unknown.get(turn.id);
+        if (!run || !isTerminalStatus(mapTurnStatus(turn.status, false))) continue;
+        if (this.isRunLive(run, conversation)) {
+          const owned = this.runCommandItems.get(turn.id);
+          if (owned?.size) {
+            const connection = this.runtime.getConversationConnection(conversation.id)!;
+            const terminals = await connection.process.listBackgroundTerminals(conversation.threadId!);
+            if (terminals.some(t => typeof t.itemId === 'string' && owned.has(t.itemId))) {
+              throw new Error('本轮仍有命令在运行，请等待结束或重试停止。');
+            }
+          }
+        }
+        verified.add(turn.id);
+      }
+      if (verified.size && this.fileSync) await this.fileSync.finalize(conversation.projectId);
+      await this.mergeHistory(conversation, history.turns, verified, true);
+      for (const id of verified) {
+        this.runCommandItems.delete(id);
+        this.expireRunApprovals(id, 'expired');
+      }
       conversation = this.requireConversation(
         input.projectId,
         input.conversationId,
@@ -1301,7 +1324,13 @@ export class ChatService implements ChatSettingsGuard {
         historyError: null,
         touch: false,
       });
-      return this.snapshot(conversation);
+      const snapshot = this.snapshot(conversation);
+      const inProgress = new Set(history.turns.filter(turn => turn.status === 'inProgress').map(turn => turn.id));
+      return {
+        ...snapshot,
+        runs: snapshot.runs.map(run => run.status === 'unknown' && inProgress.has(run.id)
+          ? { ...run, canRetryStop: true } : run),
+      };
     } catch (error) {
       const message = sanitizeSummary(
         `历史暂时无法核实：${errorMessage(error)}`,
@@ -1489,6 +1518,23 @@ export class ChatService implements ChatSettingsGuard {
       run.runtimeInstanceId !== this.runtimeInstanceId ||
       !this.isRunLive(run, conversation)
     ) {
+      // The user explicitly clicked Stop on a turn reported in progress
+      // after restart. Verify the bound account and exact turn again before
+      // interrupting it. A history refresh alone never interrupts a turn.
+      if (run.status === 'unknown' && run.turnId && conversation.threadId) {
+        const { threadId } = conversation;
+        const { turnId } = run;
+        await this.withExecutionLock(conversation.id, async () => {
+          const connection = await this.ensureHistoryConnection(conversation);
+          await this.verifyAccount(connection, conversation);
+          const history = await this.readHistory(connection, threadId, new Map(), turnId);
+          const turn = history.turns.find(item => item.id === turnId);
+          if (turn?.status === 'inProgress') await connection.process.interruptTurn(threadId, turnId);
+        });
+        const refreshed = await this.loadConversation(input);
+        if (refreshed.runs.some(item => item.id === run.id && isTerminalStatus(item.status))) return;
+        throw new ChatStoreError('chat-stop-failed', '服务尚未确认执行结束，请稍后重新核实。');
+      }
       throw new ChatStoreError(
         'chat-run-orphaned',
         '该运行所属的 Codex 进程已不在当前应用实例中，只能保留待核实记录。',
@@ -2004,6 +2050,8 @@ export class ChatService implements ChatSettingsGuard {
     const snapshot = this.store.snapshot(conversation, pending);
     return {
       ...snapshot,
+      runs: snapshot.runs.map(run => run.status === 'unknown' && this.runConnections.has(run.id)
+        ? { ...run, canRetryStop: true } : run),
       approvals: this.store
         .listApprovals(conversation.id)
         .map(publicApprovalFromRecord),
@@ -2057,7 +2105,11 @@ export class ChatService implements ChatSettingsGuard {
       type: 'run',
       projectId: record.projectId,
       conversationId: record.conversationId,
-      run: publicRunFromRecord(record),
+      run: {
+        ...publicRunFromRecord(record),
+        ...(record.status === 'unknown' && this.runConnections.has(record.id)
+          ? { canRetryStop: true } : {}),
+      },
     });
   }
 
@@ -2358,6 +2410,7 @@ export class ChatService implements ChatSettingsGuard {
       : null;
 
     const inFlight: InFlightSubmission = {
+      execution: toolboxContext?.execution,
       conversationId: conversation.id,
       projectId: conversation.projectId,
       submissionId: input.submissionId,
@@ -2670,6 +2723,7 @@ export class ChatService implements ChatSettingsGuard {
       // An unbound folder still supports a normal project conversation.
       return null;
     }
+    let environmentError = '';
     let environment: ChatToolboxEnvironment;
     try {
       environment = this.settingsService.getChatToolboxEnvironment(
@@ -2678,9 +2732,8 @@ export class ChatService implements ChatSettingsGuard {
     } catch (error) {
       const message =
         error instanceof Error ? error.message : errorMessage(error);
-      throw new PreSendError(
-        `工具箱「${toolbox.name}」的 Python 运行环境不可用：${message} 请先在依赖设置中修正该环境的根目录。`,
-      );
+      environment = { environmentPath: '' };
+      environmentError = message;
     }
     const resolved =
       environment.environmentPath && environment.interpreterPath
@@ -2690,7 +2743,7 @@ export class ChatService implements ChatSettingsGuard {
           }
         : undefined;
     const interpreterVersion = environment.interpreterVersion ?? '';
-    const developerInstructions = buildToolboxDeveloperInstructions({
+    const instructions = buildToolboxDeveloperInstructions({
       toolbox,
       agentsText: toolbox.agentsText,
       ...(resolved
@@ -2701,6 +2754,10 @@ export class ChatService implements ChatSettingsGuard {
         : {}),
       projectRoot,
     });
+    const developerInstructions = environmentError
+      ? instructions + '\n当前 Python 配置不可用：' + environmentError +
+        '。普通对话和阅读项目仍可继续，不能执行专业计算，请在需要计算时提示修复环境。'
+      : instructions;
     const toolboxEnvironment: Record<string, string> = {
       CHATFGM_TOOLBOX: toolbox.name,
       CHATFGM_TOOLBOX_DIR: toolbox.directory,
@@ -3171,7 +3228,7 @@ export class ChatService implements ChatSettingsGuard {
         async () => {
           const connection = await this.ensureHistoryConnection(conversation);
           await this.verifyAccount(connection, conversation);
-          return this.readHistory(connection, conversation.threadId!);
+          return this.readHistory(connection, conversation.threadId!, this.store.confirmedHistory(conversation.id));
         },
       );
       await this.mergeHistory(conversation, history.turns);
@@ -3194,6 +3251,17 @@ export class ChatService implements ChatSettingsGuard {
         );
         if (userItem?.clientId === submission.submissionId) {
           const receipt = this.receiptForSubmission(refreshed ?? submission);
+          if (receipt && receipt.run.id === turn.id && turn.status === 'inProgress') {
+            // Explicit retry found the original submission in this turn.
+            // Its delivery is confirmed even though execution is not over.
+            this.store.updateSubmission(
+              submission.projectId, submission.conversationId, submission.submissionId,
+              { stage: 'accepted', verification: 'history-confirmed' },
+            );
+            return { status: 'success', value: {
+              ...receipt, run: { ...receipt.run, canRetryStop: true },
+            } };
+          }
           if (receipt) return { status: 'success', value: receipt };
         }
       }
@@ -3247,461 +3315,375 @@ export class ChatService implements ChatSettingsGuard {
   private async readHistory(
     connection: ChatRuntimeConnection,
     threadId: string,
+    confirmed = new Map<string, { status: ChatRunStatus; position: number }>(),
+    targetTurnId?: string,
   ): Promise<HistoryResult> {
-    // History reads use the paginated read-only APIs only. thread/resume or
-    // thread/read can attach/cancel an active thread; list/turns/list and
-    // items/list observe it without changing ownership or configuration.
-    const thread: Record<string, unknown> = {
-      id: threadId,
-      historyMode: 'paginated',
-    };
-    const historyMode =
-      typeof thread.historyMode === 'string' ? thread.historyMode : '';
+    // Listing turns does not resume, interrupt, or take ownership of a thread.
+    // A cold load asks for complete pages. Later loads only need the details
+    // for new, changed or unverified turns. Keep their original positions.
     const turns: HistoryTurn[] = [];
-    let itemCount = 0;
+    const seen = new Set<string>();
+    const missing: HistoryTurn[] = [];
     let jsonBytes = 0;
-    const pushTurn = (
-      turnValue: unknown,
-      itemEntries?: Array<{
-        item: Record<string, unknown>;
-        startedAtMs: number | null;
-        completedAtMs: number | null;
-      }>,
-    ): void => {
-      const turn = objectRecord(turnValue);
-      const id = typeof turn.id === 'string' ? turn.id : '';
-      if (!id) throw new Error('Codex 历史中的 turn 缺少 id。');
-      if (turns.some((existing) => existing.id === id)) return;
-      if (turns.length >= CHAT_LIMITS.historyTurns) {
-        throw new Error(
-          `历史 turn 数量超过 ${CHAT_LIMITS.historyTurns} 页上限，未读取更多内容。`,
-        );
-      }
-      const items: Array<Record<string, unknown>> = [];
-      const itemTimes: HistoryTurn['itemTimes'] = [];
-      const rawItems = Array.isArray(turn.items) ? turn.items : [];
-      if (itemEntries) {
-        for (const entry of itemEntries) {
-          items.push(entry.item);
-          itemTimes.push({
-            startedAtMs: entry.startedAtMs,
-            completedAtMs: entry.completedAtMs,
-          });
-        }
-      } else {
-        for (const value of rawItems) {
-          if (!value || typeof value !== 'object') continue;
-          items.push(value as Record<string, unknown>);
-          itemTimes.push({ startedAtMs: null, completedAtMs: null });
-        }
-      }
-      itemCount += items.length;
+    let itemCount = 0;
+    let itemPages = 0;
+    function account(page: unknown, count: number) {
+      itemCount += count;
       if (itemCount > CHAT_LIMITS.historyItems) {
-        throw new Error(
-          `历史 item 数量超过 ${CHAT_LIMITS.historyItems} 上限，未读取更多内容。`,
-        );
+        throw new Error(`历史 item 数量超过 ${CHAT_LIMITS.historyItems} 上限，未读取更多内容。`);
       }
-      jsonBytes += utf8Bytes(JSON.stringify(turnValue));
+      jsonBytes += utf8Bytes(JSON.stringify(page));
       if (jsonBytes > CHAT_LIMITS.historyJsonBytes) {
-        throw new Error(
-          `历史记录超过 ${CHAT_LIMITS.historyJsonBytes} 字节上限，未读取更多内容。`,
-        );
+        throw new Error(`历史记录超过 ${CHAT_LIMITS.historyJsonBytes} 字节上限，未读取更多内容。`);
       }
-      turns.push({
-        id,
-        status: typeof turn.status === 'string' ? turn.status : 'unknown',
-        startedAt: numberOrNull(turn.startedAt),
-        completedAt: numberOrNull(turn.completedAt),
-        error:
-          turn.error && typeof turn.error === 'object'
-            ? (turn.error as Record<string, unknown>)
-            : null,
-        items,
-        itemTimes,
+    }
+    function next(value: unknown, cursors: Set<string>) {
+      if (typeof value !== 'string' || !value) return null;
+      if (cursors.has(value)) throw new Error('历史分页游标重复，已停止读取；请稍后重试。');
+      cursors.add(value);
+      return value;
+    }
+    function addItem(turn: HistoryTurn, item: Record<string, unknown>, times: Record<string, unknown>) {
+      if (!item.type) return;
+      turn.items.push(item);
+      turn.itemTimes.push({
+        startedAtMs: numberOrNull(times.startedAtMs),
+        completedAtMs: numberOrNull(times.completedAtMs),
       });
-    };
-
-    if (historyMode === 'paginated') {
-      let cursor: string | null = null;
-      const turnCursors = new Set<string>();
-      let turnPages = 0;
-      let itemPages = 0;
-      const accountPage = (page: unknown): void => {
-        jsonBytes += utf8Bytes(JSON.stringify(page));
-        if (jsonBytes > CHAT_LIMITS.historyJsonBytes) {
-          throw new Error(`历史记录超过 ${CHAT_LIMITS.historyJsonBytes} 字节上限，未读取更多内容。`);
-        }
-      };
-      const nextCursor = (value: unknown, seen: Set<string>): string | null => {
-        if (typeof value !== 'string' || !value) return null;
-        if (seen.has(value)) throw new Error('历史分页游标重复，已停止读取；请稍后重试。');
-        seen.add(value);
-        return value;
-      };
-      do {
-        if (++turnPages > CHAT_LIMITS.historyTurns) {
-          throw new Error('历史 turn 分页数量超过上限，已停止读取。');
-        }
-        const page = await connection.process.listThreadTurns({
-          threadId,
-          ...(cursor ? { cursor } : {}),
-          limit: TURN_PAGE_SIZE,
-          sortDirection: 'asc',
-          itemsView: 'summary',
-        });
-        accountPage(page);
-        const data = Array.isArray(page.data) ? page.data : [];
-        for (const turn of data) pushTurn(turn);
-        cursor = nextCursor(page.nextCursor, turnCursors);
-      } while (cursor);
-      for (const turn of turns) {
-        let itemCursor: string | null = null;
-        const itemCursors = new Set<string>();
-        const entries: Array<{
-          item: Record<string, unknown>;
-          startedAtMs: number | null;
-          completedAtMs: number | null;
-        }> = [];
-        do {
-          if (++itemPages > CHAT_LIMITS.historyItems) {
-            throw new Error('历史 item 分页数量超过上限，已停止读取。');
-          }
-          const page = await connection.process.listThreadItems({
-            threadId,
-            turnId: turn.id,
-            ...(itemCursor ? { cursor: itemCursor } : {}),
-            limit: ITEM_PAGE_SIZE,
-            sortDirection: 'asc',
-          });
-          accountPage(page);
-          const data = Array.isArray(page.data) ? page.data : [];
-          itemCount += data.length;
-          if (itemCount > CHAT_LIMITS.historyItems) {
-            throw new Error(`历史 item 数量超过 ${CHAT_LIMITS.historyItems} 上限，未读取更多内容。`);
-          }
-          for (const value of data) {
-            const entry = objectRecord(value);
-            const item = objectRecord(entry.item);
-            if (!item.type) continue;
-            entries.push({
-              item,
-              startedAtMs: numberOrNull(entry.startedAtMs),
-              completedAtMs: numberOrNull(entry.completedAtMs),
-            });
-          }
-          itemCursor = nextCursor(page.nextCursor, itemCursors);
-        } while (itemCursor);
-        turn.items = entries.map((entry) => entry.item);
-        turn.itemTimes = entries.map((entry) => ({
-          startedAtMs: entry.startedAtMs,
-          completedAtMs: entry.completedAtMs,
-        }));
-      }
-      return { turns, thread };
     }
 
-    if (Array.isArray(thread.turns) && thread.turns.length > 0) {
-      for (const turn of thread.turns) pushTurn(turn);
-      return { turns, thread };
-    }
-    // Older or unrecognized history mode: fall back to the paginated API.
+    const cold = !targetTurnId && confirmed.size === 0;
+    const cursors = new Set<string>();
     let cursor: string | null = null;
     do {
+      if (cursors.size >= CHAT_LIMITS.historyPages) throw new Error('历史轮次分页数量超过上限。');
       const page = await connection.process.listThreadTurns({
-        threadId,
-        ...(cursor ? { cursor } : {}),
-        limit: TURN_PAGE_SIZE,
+        threadId, ...(cursor ? { cursor } : {}),
+        limit: cold ? 10 : TURN_PAGE_SIZE,
         sortDirection: 'asc',
-        itemsView: 'summary',
+        itemsView: cold ? 'full' : 'notLoaded',
+        deferImages: true,
       });
-      const data = Array.isArray(page.data) ? page.data : [];
-      for (const turn of data) pushTurn(turn);
-      cursor =
-        typeof page.nextCursor === 'string' ? page.nextCursor : null;
-    } while (cursor);
-    for (const turn of turns) {
-      let itemCursor: string | null = null;
-      turn.items = [];
-      turn.itemTimes = [];
-      do {
-        const page = await connection.process.listThreadItems({
-          threadId,
-          turnId: turn.id,
-          ...(itemCursor ? { cursor: itemCursor } : {}),
-          limit: ITEM_PAGE_SIZE,
-          sortDirection: 'asc',
-        });
-        const data = Array.isArray(page.data) ? page.data : [];
-        for (const value of data) {
-          const entry = objectRecord(value);
-          const item = objectRecord(entry.item);
-          if (!item.type) continue;
-          turn.items.push(item);
-          turn.itemTimes.push({
-            startedAtMs: numberOrNull(entry.startedAtMs),
-            completedAtMs: numberOrNull(entry.completedAtMs),
-          });
+      account(page, 0);
+      for (const value of Array.isArray(page.data) ? page.data : []) {
+        const raw = objectRecord(value);
+        const id = typeof raw.id === 'string' ? raw.id : '';
+        if (!id) throw new Error('Codex 历史中的 turn 缺少 id。');
+        if (seen.has(id) || (targetTurnId && targetTurnId !== id)) continue;
+        seen.add(id);
+        const turn: HistoryTurn = {
+          id, status: typeof raw.status === 'string' ? raw.status : 'unknown',
+          startedAt: numberOrNull(raw.startedAt), completedAt: numberOrNull(raw.completedAt),
+          error: raw.error && typeof raw.error === 'object' ? objectRecord(raw.error) : null,
+          items: [], itemTimes: [],
+        };
+        const known = confirmed.get(id);
+        if (targetTurnId || (known && known.status === mapTurnStatus(raw.status, false)
+            && known.position === turns.length * 1_000_000 + 1)) {
+          turn.cached = true;
+        } else if (raw.itemsView === 'full' && Array.isArray(raw.items)) {
+          account(null, raw.items.length);
+          for (const item of raw.items) addItem(turn, objectRecord(item), objectRecord(item));
+        } else {
+          missing.push(turn);
         }
-        itemCursor =
-          typeof page.nextCursor === 'string' ? page.nextCursor : null;
-      } while (itemCursor);
-      jsonBytes += utf8Bytes(JSON.stringify(turn.items));
-      if (jsonBytes > CHAT_LIMITS.historyJsonBytes) {
-        throw new Error(
-          `历史记录超过 ${CHAT_LIMITS.historyJsonBytes} 字节上限，未读取更多内容。`,
-        );
+        turns.push(turn);
       }
-      if (
-        turn.items.length > CHAT_LIMITS.historyItems ||
-        turns.reduce((sum, value) => sum + value.items.length, 0) >
-          CHAT_LIMITS.historyItems
-      ) {
-        throw new Error(
-          `历史 item 数量超过 ${CHAT_LIMITS.historyItems} 上限，未读取更多内容。`,
-        );
+      if (targetTurnId && turns.length) break;
+      cursor = next(page.nextCursor, cursors);
+    } while (cursor);
+
+    // Some app-server versions return summary-only pages. Read their item
+    // pages in a bounded pool, retaining the order of both turns and items.
+    let index = 0;
+    async function readNext() {
+      while (index < missing.length) {
+        const turn = missing[index++];
+        let itemCursor: string | null = null;
+        const itemCursors = new Set<string>();
+        do {
+          if (++itemPages > CHAT_LIMITS.historyPages) throw new Error('历史 item 分页数量超过上限。');
+          const page = await connection.process.listThreadItems({
+            threadId, turnId: turn.id,
+            ...(itemCursor ? { cursor: itemCursor } : {}),
+            limit: ITEM_PAGE_SIZE, sortDirection: 'asc',
+          });
+          const data = Array.isArray(page.data) ? page.data : [];
+          account(page, data.length);
+          for (const value of data) {
+            const entry = objectRecord(value);
+            addItem(turn, objectRecord(entry.item), entry);
+          }
+          itemCursor = next(page.nextCursor, itemCursors);
+        } while (itemCursor);
       }
     }
-    return { turns, thread };
+    await Promise.all(Array.from({ length: Math.min(4, missing.length) }, readNext));
+    return { turns, thread: { id: threadId, historyMode: 'paginated' } };
   }
 
   private async mergeHistory(
     conversation: ChatConversationRecord,
     turns: readonly HistoryTurn[],
+    verified = new Set<string>(),
+    returnsSnapshot = false,
   ): Promise<void> {
     await this.withConversationLock(conversation.id, async () => {
+      if (turns.every(turn => turn.cached)) return;
+      const savedMessages: ChatMessageRecord[] = [];
+      const savedRuns: ChatRunRecord[] = [];
       const existingMessages = new Map(
         this.store
           .listMessages(conversation.id)
           .map((message) => [message.id, message]),
       );
+      const usersByTurn = new Map([...existingMessages.values()]
+        .filter(message => message.role === 'user' && message.turnId)
+        .map(message => [message.turnId, message]));
       const existingRuns = new Map(
         this.store
           .listRuns(conversation.id)
           .map((run) => [run.id, run]),
       );
-      for (const [turnIndex, turn] of turns.entries()) {
-        const userEntry = turn.items.find(
-          (item) => item.type === 'userMessage',
-        );
-        const clientId =
-          userEntry && typeof userEntry.clientId === 'string'
-            ? userEntry.clientId
-            : null;
-        const submission = clientId
-          ? this.store.getSubmission(
-              conversation.projectId,
-              conversation.id,
-              clientId,
-            )
-          : this.store.getSubmissionByThreadTurn(
-              conversation.threadId ?? '',
-              turn.id,
-            );
-        const existingUserByTurn = [...existingMessages.values()].find(
-          (message) =>
-            message.turnId === turn.id && message.role === 'user',
-        );
-        const userText =
-          submission?.input.text ||
-          contentText(userEntry?.content) ||
-          existingUserByTurn?.text ||
-          '';
-        const userMessageId =
-          submission
-            ? `user:${submission.submissionId}`
-            : existingUserByTurn?.id ?? `user:${turn.id}`;
-        const orderBase = turnIndex * 1_000_000;
-        const startedMs =
-          timestampMs(turn.startedAt) ??
-          existingUserByTurn?.createdAt ??
-          Date.now();
-        const userReferences =
-          submission?.input.references ??
-          existingUserByTurn?.references ??
-          [];
-        const userChanged =
-          !existingUserByTurn ||
-          existingUserByTurn.text !== userText ||
-          !referencesEqual(existingUserByTurn.references, userReferences);
-        const userMessage: ChatMessageRecord = {
-          id: userMessageId,
-          conversationId: conversation.id,
-          projectId: conversation.projectId,
-          role: 'user',
-          text: userText,
-          format: 'text',
-          order: orderBase + 1,
-          createdAt: startedMs,
-          revision: existingUserByTurn
-            ? userChanged
-              ? existingUserByTurn.revision + 1
-              : existingUserByTurn.revision
-            : 1,
-          references: [...userReferences],
-          runId: turn.id,
-          turnId: turn.id,
-          itemId:
-            userEntry && typeof userEntry.id === 'string'
-              ? userEntry.id
-              : existingUserByTurn?.itemId ?? null,
-          submissionId: submission?.submissionId ?? null,
-        };
-        this.mergeMessage(existingMessages, userMessage);
-
-        const runStatus = mapTurnStatus(turn.status, false);
-        const historyTools = turn.items
-          .map((item) => this.toolCallFromItem(item))
-          .filter((tool): tool is ChatToolCall => Boolean(tool));
-        const existingRun = existingRuns.get(turn.id);
-        const live = existingRun
-          ? this.isRunLive(existingRun, conversation)
-          : false;
-        const executionUnsettled =
-          existingRun?.status === 'unknown' &&
-          /执行链|执行会话|最终文件同步|停止未完成/.test(
-            existingRun.summary ?? '',
+      this.store.commitHistory(() => {
+        for (const [turnIndex, turn] of turns.entries()) {
+          if (turn.cached) continue;
+          const userEntry = turn.items.find(
+            (item) => item.type === 'userMessage',
           );
-        const effectiveStatus =
-          existingRun && isTerminalStatus(existingRun.status)
-            ? existingRun.status
-            : executionUnsettled
-              ? 'unknown'
-              : turn.status === 'inProgress'
-                ? live
-                  ? 'running'
-                  : 'unknown'
-                : runStatus;
-        const runTools = settleToolStatuses(
-          historyTools.length > 0
-            ? historyTools
-            : existingRun?.tools ?? [],
-          effectiveStatus,
-        );
-        // A terminal turn proves the run ended, but does not prove that an
-        // incomplete historical tool item succeeded. Remove only our stale
-        // restart notice; preserve real execution and persistence failures.
-        const previousSummary =
-          isTerminalStatus(effectiveStatus) &&
-          (existingRun?.summary === '应用已重新启动，执行状态待核实。' ||
-            existingRun?.summary === '应用重新启动后执行状态待核实。')
-            ? null
-            : existingRun?.summary ?? null;
-        const runSteps = existingRun?.steps ?? null;
-        const errorMessageText = codexErrorText(
-          objectRecord(turn.error),
-        );
-        const run: ChatRunRecord = {
-          id: turn.id,
-          conversationId: conversation.id,
-          projectId: conversation.projectId,
-          submissionId:
-            submission?.submissionId ?? `history:${turn.id}`,
-          turnId: turn.id,
-          status: effectiveStatus,
-          revision: Math.max(1, (existingRun?.revision ?? 0) + 1),
-          settings: submission
-            ? runSettingsFromInput(
-                submission.input,
-                conversation.serviceId,
-                conversation.serviceName ?? undefined,
+          const clientId =
+            userEntry && typeof userEntry.clientId === 'string'
+              ? userEntry.clientId
+              : null;
+          const submission = clientId
+            ? this.store.getSubmission(
+                conversation.projectId,
+                conversation.id,
+                clientId,
               )
-            : existingRun?.settings ?? historyRunSettings(conversation),
-          startedAt: timestampMs(turn.startedAt) ?? existingRun?.startedAt ?? null,
-          finishedAt:
-            timestampMs(turn.completedAt) ?? existingRun?.finishedAt ?? null,
-          summary:
-            errorMessageText ??
-            (executionUnsettled
-              ? existingRun?.summary ?? null
-              : effectiveStatus === 'unknown'
-                ? '应用重新启动后执行状态待核实。'
-                : previousSummary),
-          tools: runTools,
-          steps: runSteps,
-          lastError: errorMessageText ?? existingRun?.lastError ?? null,
-          runtimeInstanceId: existingRun?.runtimeInstanceId ?? null,
-          execution: existingRun?.execution ?? null,
-          createdAt: existingRun?.createdAt ?? new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        };
-        const changed =
-          !existingRun ||
-          existingRun.status !== run.status ||
-          existingRun.finishedAt !== run.finishedAt ||
-          existingRun.summary !== run.summary ||
-          JSON.stringify(existingRun.tools) !== JSON.stringify(run.tools);
-        if (changed) {
-          if (this.store.upsertRun(run)) {
-            existingRuns.set(run.id, run);
-            this.publishRun(run);
-          }
-        }
-        if (isTerminalStatus(effectiveStatus)) {
-          this.runConnections.delete(turn.id);
-        }
-
-        let itemIndex = 1;
-        for (const [index, item] of turn.items.entries()) {
-          if (item.type !== 'agentMessage') continue;
-          const itemId = typeof item.id === 'string' ? item.id : '';
-          if (!itemId) continue;
-          const text = typeof item.text === 'string' ? item.text : '';
-          const messageId = `assistant:${itemId}`;
-          const existing = existingMessages.get(messageId);
-          const itemTimes = turn.itemTimes[index];
-          const message: ChatMessageRecord = {
-            id: messageId,
+            : this.store.getSubmissionByThreadTurn(
+                conversation.threadId ?? '',
+                turn.id,
+              );
+          const existingUserByTurn = usersByTurn.get(turn.id);
+          const userText =
+            submission?.input.text ||
+            contentText(userEntry?.content) ||
+            existingUserByTurn?.text ||
+            '';
+          const userMessageId =
+            submission
+              ? `user:${submission.submissionId}`
+              : existingUserByTurn?.id ?? `user:${turn.id}`;
+          const orderBase = turnIndex * 1_000_000;
+          const startedMs =
+            timestampMs(turn.startedAt) ??
+            existingUserByTurn?.createdAt ??
+            Date.now();
+          const userReferences =
+            submission?.input.references ??
+            existingUserByTurn?.references ??
+            [];
+          const userChanged =
+            !existingUserByTurn ||
+            existingUserByTurn.text !== userText ||
+            !referencesEqual(existingUserByTurn.references, userReferences);
+          const userMessage: ChatMessageRecord = {
+            id: userMessageId,
             conversationId: conversation.id,
             projectId: conversation.projectId,
-            role: 'assistant',
-            text,
-            format: 'markdown',
-            order: orderBase + 10 + itemIndex,
-            createdAt:
-              itemTimes?.startedAtMs ??
-              itemTimes?.completedAtMs ??
-              startedMs + 1,
-            revision: existing
-              ? existing.text === text
-                ? existing.revision
-                : existing.revision + 1
+            role: 'user',
+            text: userText,
+            format: 'text',
+            order: orderBase + 1,
+            createdAt: startedMs,
+            revision: existingUserByTurn
+              ? userChanged
+                ? existingUserByTurn.revision + 1
+                : existingUserByTurn.revision
               : 1,
-            references: existing?.references ?? [],
+            references: [...userReferences],
             runId: turn.id,
             turnId: turn.id,
-            itemId,
+            itemId:
+              userEntry && typeof userEntry.id === 'string'
+                ? userEntry.id
+                : existingUserByTurn?.itemId ?? null,
             submissionId: submission?.submissionId ?? null,
           };
-          itemIndex += 1;
-          this.mergeMessage(existingMessages, message);
-        }
+          this.mergeMessage(existingMessages, userMessage, savedMessages);
 
-        if (submission) {
-          const stage = isTerminalStatus(effectiveStatus)
-            ? 'finished'
-            : submission.stage === 'unknown' ||
-                submission.stage === 'sending'
-              ? submission.stage
-              : 'accepted';
-          this.store.updateSubmission(
-            submission.projectId,
-            submission.conversationId,
-            submission.submissionId,
-            {
-              stage:
-                submission.stage === 'finished' ? 'finished' : stage,
-              threadId: conversation.threadId,
-              turnId: turn.id,
-              userMessageId,
+          const runStatus = mapTurnStatus(turn.status, false);
+          const historyTools = turn.items
+            .map((item) => this.toolCallFromItem(item))
+            .filter((tool): tool is ChatToolCall => Boolean(tool));
+          const existingRun = existingRuns.get(turn.id);
+          const live = existingRun
+            ? this.isRunLive(existingRun, conversation)
+            : false;
+          const executionUnsettled =
+            !verified.has(turn.id) && existingRun?.status === 'unknown' &&
+            /执行链|执行会话|最终文件同步|停止未完成/.test(
+              existingRun.summary ?? '',
+            );
+          const effectiveStatus =
+            existingRun && isTerminalStatus(existingRun.status)
+              ? existingRun.status
+              : executionUnsettled
+                ? 'unknown'
+                : turn.status === 'inProgress'
+                  ? live
+                    ? 'running'
+                    : 'unknown'
+                  : runStatus;
+          const runTools = settleToolStatuses(
+            historyTools.length > 0
+              ? historyTools
+              : existingRun?.tools ?? [],
+            effectiveStatus,
+          );
+          // A terminal turn proves the run ended, but does not prove that an
+          // incomplete historical tool item succeeded. Remove only our stale
+          // restart notice; preserve real execution and persistence failures.
+          const previousSummary =
+            isTerminalStatus(effectiveStatus) &&
+            (verified.has(turn.id) || existingRun?.summary === '应用已重新启动，执行状态待核实。' ||
+              existingRun?.summary === '应用重新启动后执行状态待核实。')
+              ? null
+              : existingRun?.summary ?? null;
+          const runSteps = existingRun?.steps ?? null;
+          const errorMessageText = codexErrorText(
+            objectRecord(turn.error),
+          );
+          const run: ChatRunRecord = {
+            id: turn.id,
+            conversationId: conversation.id,
+            projectId: conversation.projectId,
+            submissionId:
+              submission?.submissionId ?? `history:${turn.id}`,
+            turnId: turn.id,
+            status: effectiveStatus,
+            revision: Math.max(1, (existingRun?.revision ?? 0) + 1),
+            settings: submission
+              ? runSettingsFromInput(
+                  submission.input,
+                  conversation.serviceId,
+                  conversation.serviceName ?? undefined,
+                )
+              : existingRun?.settings ?? historyRunSettings(conversation),
+            startedAt: timestampMs(turn.startedAt) ?? existingRun?.startedAt ?? null,
+            finishedAt:
+              timestampMs(turn.completedAt) ?? existingRun?.finishedAt ?? null,
+            summary:
+              errorMessageText ??
+              (executionUnsettled
+                ? existingRun?.summary ?? null
+                : effectiveStatus === 'unknown'
+                  ? '应用重新启动后执行状态待核实。'
+                  : previousSummary),
+            tools: runTools,
+            steps: runSteps,
+            lastError: errorMessageText ?? (verified.has(turn.id) ? null : existingRun?.lastError ?? null),
+            runtimeInstanceId: existingRun?.runtimeInstanceId ?? null,
+            execution: existingRun?.execution ?? null,
+            createdAt: existingRun?.createdAt ?? new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          };
+          const changed =
+            !existingRun ||
+            existingRun.status !== run.status ||
+            existingRun.finishedAt !== run.finishedAt ||
+            existingRun.summary !== run.summary ||
+            JSON.stringify(existingRun.tools) !== JSON.stringify(run.tools);
+          if (changed) {
+            if (this.store.upsertRun(run, false)) {
+              existingRuns.set(run.id, run);
+              savedRuns.push(run);
+            }
+          }
+
+          let itemIndex = 1;
+          for (const [index, item] of turn.items.entries()) {
+            if (item.type !== 'agentMessage') continue;
+            const itemId = typeof item.id === 'string' ? item.id : '';
+            if (!itemId) continue;
+            const text = typeof item.text === 'string' ? item.text : '';
+            const messageId = `assistant:${itemId}`;
+            const existing = existingMessages.get(messageId);
+            const itemTimes = turn.itemTimes[index];
+            const message: ChatMessageRecord = {
+              id: messageId,
+              conversationId: conversation.id,
+              projectId: conversation.projectId,
+              role: 'assistant',
+              phase: item.phase === 'commentary' || item.phase === 'final_answer' ? item.phase : existing?.phase,
+              text,
+              format: 'markdown',
+              order: orderBase + 10 + itemIndex,
+              createdAt:
+                itemTimes?.startedAtMs ??
+                itemTimes?.completedAtMs ??
+                startedMs + 1,
+              revision: existing
+                ? existing.text === text && (!item.phase || item.phase === existing.phase)
+                  ? existing.revision
+                  : existing.revision + 1
+                : 1,
+              references: existing?.references ?? [],
               runId: turn.id,
-              verification: 'history-confirmed',
-            },
-          );
-          this.store.clearSubmittedDraftIfUnchanged(
-            conversation.id,
-            submission.input,
-          );
+              turnId: turn.id,
+              itemId,
+              submissionId: submission?.submissionId ?? null,
+            };
+            itemIndex += 1;
+            this.mergeMessage(existingMessages, message, savedMessages);
+          }
+
+          if (submission) {
+            const stage = isTerminalStatus(effectiveStatus)
+              ? 'finished'
+              : submission.stage === 'unknown' ||
+                  submission.stage === 'sending'
+                ? submission.stage
+                : 'accepted';
+            this.store.updateSubmission(
+              submission.projectId,
+              submission.conversationId,
+              submission.submissionId,
+              {
+                stage:
+                  submission.stage === 'finished' ? 'finished' : stage,
+                threadId: conversation.threadId,
+                turnId: turn.id,
+                userMessageId,
+                runId: turn.id,
+                verification: 'history-confirmed',
+              },
+            );
+            // Only a previously unacknowledged delivery can still own the draft.
+            // Replaying a finished turn must never clear a later identical message.
+            if (submission.stage === 'sending' || submission.stage === 'unknown') {
+              this.store.clearSubmittedDraftIfUnchanged(conversation.id, submission.input);
+            }
+          }
         }
+        if (savedMessages.length || savedRuns.length) this.store.touchConversation(conversation.id);
+      });
+      // A normal load delivers a single snapshot, not a stream of past
+      // messages and task notifications. Explicit reconciliation still
+      // publishes changes to the already open conversation.
+      for (const saved of savedMessages) {
+        if (!returnsSnapshot) this.publishMessage(saved);
+        const live = this.liveMessages.get(saved.id);
+        if (live && live.record.text === saved.text) {
+          if (live.timer) clearTimeout(live.timer);
+          this.liveMessages.delete(saved.id);
+          if (live.failed) this.clearMessagePersistenceFailure(live.record.turnId ?? '', live.error);
+        }
+      }
+      for (const run of savedRuns) {
+        if (isTerminalStatus(run.status)) this.runConnections.delete(run.id);
+        if (!returnsSnapshot || verified.has(run.id)) this.publishRun(run);
       }
     });
   }
@@ -3709,34 +3691,24 @@ export class ChatService implements ChatSettingsGuard {
   private mergeMessage(
     existing: Map<string, ChatMessageRecord>,
     message: ChatMessageRecord,
+    saved: ChatMessageRecord[],
   ): void {
     const current = existing.get(message.id);
     if (
       current &&
-      current.text === message.text &&
+      current.text === message.text && current.phase === message.phase &&
       current.revision === message.revision &&
       referencesEqual(current.references, message.references) &&
       current.order === message.order
     ) {
       return;
     }
-    if (this.store.upsertMessage(message)) {
-      const saved = this.store.getMessage(message.id);
-      if (saved) {
-        existing.set(message.id, saved);
-        this.publishMessage(saved);
-        const live = this.liveMessages.get(message.id);
-        if (live && live.record.text === saved.text) {
-          if (live.timer) clearTimeout(live.timer);
-          this.liveMessages.delete(message.id);
-          if (live.failed) {
-            this.clearMessagePersistenceFailure(
-              live.record.turnId ?? '',
-              live.error,
-            );
-          }
-        }
-      }
+    // The same text can move when older turns are filled in. Persist its
+    // new order with a fresh revision so the store and renderer agree.
+    if (current && message.revision === current.revision) message.revision++;
+    if (this.store.upsertMessage(message, false)) {
+      existing.set(message.id, message);
+      saved.push(message);
     }
   }
 
@@ -3887,6 +3859,7 @@ export class ChatService implements ChatSettingsGuard {
           this.publishRun(run);
         }
       } else if (
+        (execution && !run.execution) ||
         !run.submissionId ||
         run.submissionId !== submission.submissionId ||
         ((run.status === 'running' || run.status === 'unknown') &&
@@ -4471,6 +4444,7 @@ export class ChatService implements ChatSettingsGuard {
         typeof turn.status === 'string' ? turn.status : 'inProgress',
         timestampMs(turn.startedAt),
         connection.generation,
+        inFlight.execution,
       ).then(
         (receipt) => inFlight.acceptance.resolve(receipt),
         (error) => inFlight.acceptance.reject(error),
@@ -4716,9 +4690,11 @@ export class ChatService implements ChatSettingsGuard {
     const id = `assistant:${itemId}`;
     const existing = this.store.getMessage(id);
     const live = this.liveMessages.get(id);
+    const phase = item.phase === 'commentary' || item.phase === 'final_answer'
+      ? item.phase : existing?.phase;
     if (
       existing &&
-      existing.text === text &&
+      existing.text === text && existing.phase === phase &&
       existing.runId === turnId &&
       !live?.failed
     ) {
@@ -4731,6 +4707,7 @@ export class ChatService implements ChatSettingsGuard {
       conversationId: conversation.id,
       projectId: conversation.projectId,
       role: 'assistant',
+      phase,
       text,
       format: 'markdown',
       order:

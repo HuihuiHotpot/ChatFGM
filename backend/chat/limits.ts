@@ -15,7 +15,7 @@ export const CHAT_LIMITS = {
   directoryListBytes: 64 * 1024,
   draftChars: 256 * 1024,
   titleChars: 80,
-  historyTurns: 500,
+  historyPages: 20_000,
   historyItems: 20_000,
   historyJsonBytes: 64 * 1024 * 1024,
   previewTokens: 256,

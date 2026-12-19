@@ -86,6 +86,12 @@ await build({
   logLevel: 'info',
 });
 
+await build({
+  entryPoints: [path.join(projectRoot, 'backend/filesystem/io-worker.ts')],
+  outfile: path.join(dist, 'main/io-worker.mjs'),
+  bundle: true, platform: 'node', format: 'esm', target: 'node24',
+});
+
 console.log(`Built main:    ${path.relative(projectRoot, mainOutput)}`);
 console.log(`Built preload: ${path.relative(projectRoot, preloadOutput)}`);
 console.log(

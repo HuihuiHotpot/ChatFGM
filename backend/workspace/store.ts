@@ -28,6 +28,7 @@ interface ProjectWorkspaceRow {
 }
 
 interface DraftRow {
+  superseded_by?: string | null;
   file_identity: string;
   payload: string;
   updated_at: string;
@@ -156,7 +157,79 @@ export class WorkspaceStore {
     }
   }
 
+  // A failed load must not give a new session ownership of the old snapshot.
+  // Keep its edits separate until a healthy session can merge them.
+  saveRecoverySession(projectId: string, snapshot: ProjectWorkspaceSnapshot) {
+    this.assertProjectOwnership(projectId, snapshot);
+    if (!snapshot.tabs.some(tab => tab.draft)) {
+      this.clearRecoverySession(projectId);
+      return;
+    }
+    this.database.prepare(
+      `INSERT INTO workspace_preserved_records (project_id, record_key, payload, updated_at)
+       VALUES (?, 'recovery:active', ?, ?) ON CONFLICT(project_id, record_key)
+       DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at`,
+    ).run(projectId, JSON.stringify(snapshot), new Date().toISOString());
+  }
+
+  private clearRecoverySession(projectId: string) {
+    this.database.prepare(
+      "DELETE FROM workspace_preserved_records WHERE project_id = ? AND record_key = 'recovery:active'",
+    ).run(projectId);
+  }
+
   loadProject(projectId: string): ProjectWorkspaceRecord {
+    const rescue = this.database.prepare(
+      "SELECT payload, updated_at FROM workspace_preserved_records WHERE project_id = ? AND record_key = 'recovery:active'",
+    ).get(projectId) as { payload: string; updated_at: string } | undefined;
+    if (!rescue) return this.loadPrimary(projectId);
+    const snapshot = parseStored(rescue.payload, '临时恢复副本', parseProjectWorkspace);
+    // Compare per file: saving one tab must not discard another tab's draft.
+    const newer = this.database.prepare(
+      'SELECT file_identity, version FROM saved_file_versions WHERE project_id = ? AND julianday(updated_at) > julianday(?)',
+    ).all(projectId, rescue.updated_at) as unknown as Array<{ file_identity: string; version: string }>;
+    const versions = new Map(newer.map(row => [row.file_identity, row.version]));
+    for (const tab of snapshot.tabs) {
+      const version = versions.get(tab.identity);
+      if (tab.draft && version) tab.draft.supersededBy = version;
+    }
+    let original: ProjectWorkspaceRecord;
+    try {
+      original = this.loadPrimary(projectId);
+    } catch (error) {
+      if (!(error instanceof WorkspaceStoreError) || error.code !== 'workspace-corrupt') throw error;
+      return { snapshot, revision: 0, recoveryOnly: true, savedVersions: this.savedVersions(projectId) };
+    }
+    const tabs = new Map(original.snapshot?.tabs.map(tab => [tab.identity, tab]));
+    for (const tab of snapshot.tabs) {
+      const old = tabs.get(tab.identity);
+      if (old?.draft && !tab.draft) continue;
+      if (old?.draft && old.draft.content !== tab.draft?.content) {
+        // Preserve both versions if the primary storage came back online.
+        this.database.prepare(
+          'INSERT OR IGNORE INTO workspace_preserved_records (project_id, record_key, payload, updated_at) VALUES (?, ?, ?, ?)',
+        ).run(projectId, `prior:${original.revision}:${tab.identity}`, JSON.stringify(old), new Date().toISOString());
+      }
+      tabs.set(tab.identity, tab);
+    }
+    return { ...original, snapshot: { ...snapshot, tabs: [...tabs.values()] } };
+  }
+
+  private savedVersions(projectId: string): Record<string, string> {
+    const savedVersionRows = this.database
+      .prepare(
+        'SELECT file_identity, version FROM saved_file_versions WHERE project_id = ?',
+      )
+      .all(projectId) as unknown as Array<{
+      file_identity: string;
+      version: string;
+    }>;
+    return Object.fromEntries(
+      savedVersionRows.map((row) => [row.file_identity, row.version]),
+    );
+  }
+
+  private loadPrimary(projectId: string): ProjectWorkspaceRecord {
     const project = this.database
       .prepare('SELECT id FROM projects WHERE id = ?')
       .get(projectId) as { id: string } | undefined;
@@ -225,7 +298,11 @@ export class WorkspaceStore {
     }
     const draftRows = this.database
       .prepare(
-        'SELECT file_identity, payload FROM recovery_drafts WHERE project_id = ? ORDER BY file_identity',
+        `SELECT d.file_identity, d.payload, d.updated_at, s.version AS superseded_by
+         FROM recovery_drafts d LEFT JOIN saved_file_versions s
+           ON s.project_id = d.project_id AND s.file_identity = d.file_identity
+           AND julianday(s.updated_at) > julianday(d.updated_at)
+         WHERE d.project_id = ? ORDER BY d.file_identity`,
       )
       .all(projectId) as unknown as DraftRow[];
     const drafts = new Map<string, WorkspaceTabDraft>();
@@ -235,29 +312,19 @@ export class WorkspaceStore {
         const parsed = parseDraftPayload(
           JSON.parse(draftRow.payload) as unknown,
         );
+        if (draftRow.superseded_by) parsed.supersededBy = draftRow.superseded_by;
         drafts.set(draftRow.file_identity, parsed);
       } catch {
         // Keep this row untouched. A later healthy save must not delete it.
         corruptDraftIds.push(draftRow.file_identity);
       }
     }
-    const savedVersionRows = this.database
-      .prepare(
-        'SELECT file_identity, version FROM saved_file_versions WHERE project_id = ?',
-      )
-      .all(projectId) as unknown as Array<{
-      file_identity: string;
-      version: string;
-    }>;
-    const savedVersions = Object.fromEntries(
-      savedVersionRows.map((row) => [row.file_identity, row.version]),
-    );
     return {
       revision,
       ...(corruptTabIds.length > 0 ? { corruptTabIds } : {}),
       ...(corruptTabCount > 0 ? { corruptTabCount } : {}),
       ...(corruptDraftIds.length > 0 ? { corruptDraftIds } : {}),
-      ...(savedVersionRows.length > 0 ? { savedVersions } : {}),
+      savedVersions: this.savedVersions(projectId),
       snapshot: {
         ...snapshot,
         tabs: snapshot.tabs.map((tab) => {
@@ -454,28 +521,25 @@ export class WorkspaceStore {
                updated_at = excluded.updated_at`,
           )
           .run(projectId, next, encoded, now);
-        this.database
-          .prepare('DELETE FROM recovery_drafts WHERE project_id = ?')
-          .run(projectId);
-        const insertDraft = this.database.prepare(
-          `INSERT INTO recovery_drafts
-             (project_id, file_identity, payload, updated_at)
-           VALUES (?, ?, ?, ?)`,
+        const keep = new Set(preservedCorruptDrafts.map(draft => draft.file_identity));
+        for (const tab of parsed.tabs) if (tab.draft) keep.add(tab.identity);
+        const removeDraft = this.database.prepare(
+          'DELETE FROM recovery_drafts WHERE project_id = ? AND file_identity = ?',
         );
-        for (const draft of preservedCorruptDrafts) {
-          insertDraft.run(
-            projectId,
-            draft.file_identity,
-            draft.payload,
-            draft.updated_at,
-          );
-        }
+        const previousDrafts = new Map(oldDrafts.map(draft => [draft.file_identity, draft.payload]));
+        for (const id of previousDrafts.keys()) if (!keep.has(id)) removeDraft.run(projectId, id);
+        const insertDraft = this.database.prepare(
+          `INSERT INTO recovery_drafts (project_id, file_identity, payload, updated_at)
+           VALUES (?, ?, ?, ?) ON CONFLICT(project_id, file_identity)
+           DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at`,
+        );
         for (const tab of parsed.tabs) {
           if (!tab.draft) continue;
           const payload = JSON.stringify(tab.draft);
+          if (previousDrafts.get(tab.identity) === payload) continue;
           if (
             Buffer.byteLength(payload, 'utf8') >
-            2 * 32 * 1024 * 1024
+            256 * 1024 * 1024
           ) {
             throw new WorkspaceStoreError(
               'invalid-workspace',
@@ -484,6 +548,7 @@ export class WorkspaceStore {
           }
           insertDraft.run(projectId, tab.identity, payload, now);
         }
+        this.clearRecoverySession(projectId);
         return next;
       });
     } catch (error) {

@@ -47,6 +47,7 @@ export class WorkspaceService {
   }
 
   saveProjectWorkspace(input: {
+    recoveryOnly?: boolean;
     projectId: string;
     snapshot: ProjectWorkspaceSnapshot;
     expectedRevision: number;
@@ -58,6 +59,10 @@ export class WorkspaceService {
       'expectedRevision',
     );
     return this.enqueueProject(projectId, async () => {
+      if (input.recoveryOnly) {
+        this.store.saveRecoverySession(projectId, snapshot);
+        return { revision: expectedRevision };
+      }
       const revision = this.store.saveProject(
         projectId,
         snapshot,

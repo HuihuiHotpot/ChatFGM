@@ -255,7 +255,7 @@ function draft(value: unknown): WorkspaceTabDraft {
   );
   if (
     Buffer.byteLength(content, 'utf8') + Buffer.byteLength(savedContent, 'utf8') >
-    WORKSPACE_MAX_PAYLOAD_BYTES
+    4 * WORKSPACE_MAX_PAYLOAD_BYTES
   ) {
     fail('invalid-workspace', '恢复副本超过大小限制。');
   }
@@ -356,7 +356,8 @@ export function parseProjectWorkspace(
     activeIdentity,
     tabs,
   };
-  assertPayloadSize(snapshot);
+  // Recovery drafts are validated separately and persisted in separate rows.
+  assertPayloadSize({ ...snapshot, tabs: tabs.map(tab => ({ ...tab, draft: undefined })) });
   return snapshot;
 }
 

@@ -3,6 +3,7 @@ import type { PreviewAnchor, ProjectSession } from '../../state/workspace';
 import './viewers.css';
 
 export interface HtmlViewerHostProps {
+  onLoaded: (projectId: string, url: string) => void;
   sessions: Record<string, ProjectSession>;
   currentProjectId: string | null;
 }
@@ -24,7 +25,7 @@ interface FrameRect {
   height: number;
 }
 
-function HtmlPreviewFrame({ url, anchor, title }: Pick<HtmlFrameEntry, 'url' | 'anchor' | 'title'>) {
+function HtmlPreviewFrame({ url, anchor, title, onLoad }: { onLoad: () => void } & Pick<HtmlFrameEntry, 'url' | 'anchor' | 'title'>) {
   const frameRef = useRef<HTMLIFrameElement>(null);
   const src = anchor?.fragment ? `${url}#${encodeURIComponent(anchor.fragment)}` : url;
   const previous = useRef({ src, anchor });
@@ -41,6 +42,7 @@ function HtmlPreviewFrame({ url, anchor, title }: Pick<HtmlFrameEntry, 'url' | '
   return (
     <iframe
       ref={frameRef}
+      onLoad={onLoad}
       className="html-frame"
       title={title}
       src={src}
@@ -51,6 +53,7 @@ function HtmlPreviewFrame({ url, anchor, title }: Pick<HtmlFrameEntry, 'url' | '
 }
 
 export function HtmlViewerHost({
+  onLoaded,
   sessions,
   currentProjectId,
 }: HtmlViewerHostProps) {
@@ -154,7 +157,7 @@ export function HtmlViewerHost({
           hidden={!frame.active}
           data-project-id={frame.projectId}
         >
-          <HtmlPreviewFrame url={frame.url} anchor={frame.anchor} title={frame.title} />
+          <HtmlPreviewFrame onLoad={() => onLoaded(frame.projectId, frame.url)} url={frame.url} anchor={frame.anchor} title={frame.title} />
         </div>
       ))}
     </div>

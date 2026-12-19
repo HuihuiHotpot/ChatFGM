@@ -163,6 +163,9 @@ function draftMatchesDisk(
   savedVersion: string | undefined,
 ): boolean {
   if (!savedVersion || savedVersion !== disk.version) return false;
+  // An older recovery copy can predate several quick saves. Only defer to
+  // the disk if it still matches our explicit save, never an external edit.
+  if (draft.supersededBy === savedVersion && draft.version !== savedVersion) return true;
   if (draft.bom !== (disk.bom ?? false)) return false;
   return normalizeNewlines(draft.content, draft.newline) === disk.content;
 }
@@ -320,13 +323,15 @@ export async function restoreWorkspaceSession(
     if (folderIds.has(id)) expanded[id] = true;
   }
 
-  const restoredTabs: OpenDocument[] = [];
-  const seen = new Set<string>();
-  for (const saved of workspace.tabs) {
-    if (seen.has(saved.identity)) continue;
-    seen.add(saved.identity);
+  // Read the active file first and bound concurrent reads. Restore tab order
+  // independently of disk completion order.
+  const restored = new Map<string, OpenDocument>();
+  const unique = [...new Map(workspace.tabs.map(tab => [tab.identity, tab])).values()];
+  const queue = [...unique].sort((a, b) =>
+    Number(b.identity === workspace.activeIdentity) - Number(a.identity === workspace.activeIdentity));
+  async function restore(saved: WorkspaceTabSnapshot) {
     const entry = findEntryByIdentity(session.tree, saved.identity);
-    if (!entry && !saved.draft) continue;
+    if (!entry && !saved.draft) return;
     const name = entry?.name ?? saved.name;
     const path = entry?.path ?? saved.path;
     const kind = viewerKindForFileName(name);
@@ -429,12 +434,17 @@ export async function restoreWorkspaceSession(
         // Do not leave an editable empty document behind. The stable file
         // identity remains in the tree; the normal open action retries the
         // real read and establishes the baseline/version only on success.
-        continue;
+        return;
       }
     }
     document = restoreView(document, saved.view);
-    restoredTabs.push(document);
+    restored.set(saved.identity, document);
   }
+  async function readNext() {
+    while (queue.length) await restore(queue.shift()!);
+  }
+  await Promise.all([readNext(), readNext()]);
+  const restoredTabs = unique.flatMap(tab => restored.get(tab.identity) ?? []);
 
   const selectedId =
     workspace.selectedId && findEntry(session.tree, workspace.selectedId)

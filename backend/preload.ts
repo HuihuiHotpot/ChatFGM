@@ -490,6 +490,12 @@ function isProjectTreeUpdate(
   );
 }
 
+ipcRenderer.on('chatfgm:preview-event', (_, url: string, failed: boolean) => {
+  window.dispatchEvent(new CustomEvent('chatfgm-preview-event', {
+    detail: JSON.stringify({ url, failed }),
+  }));
+});
+
 function onProjectUpdate(
   listener: (update: import('./ipc/capabilities').ProjectTreeUpdate) => void,
 ): () => void {

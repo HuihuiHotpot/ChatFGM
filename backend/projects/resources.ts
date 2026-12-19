@@ -1,8 +1,10 @@
 ﻿import { randomUUID } from 'node:crypto';
 import {
   lstatSync,
+  type Stats,
   readFileSync,
 } from 'node:fs';
+import { open } from 'node:fs/promises';
 import path from 'node:path';
 import type {
   BinaryResource,
@@ -20,7 +22,6 @@ import {
 import { ProjectService } from './service';
 
 export const MAX_BINARY_RESOURCE_BYTES = 32 * 1024 * 1024;
-export const MAX_HTML_RESOURCE_BYTES = 32 * 1024 * 1024;
 export const HTML_PREVIEW_SCHEME = 'chatfgm-preview';
 
 const IMAGE_MIME_BY_EXTENSION: Record<string, string> = {
@@ -78,12 +79,12 @@ export class ResourceError extends Error {
   }
 }
 
-function readStableFile(
+function checkResource(
   absolute: string,
-  maxBytes: number,
+  maxBytes: number | null,
   label: string,
-): Buffer {
-  let before: ReturnType<typeof lstatSync>;
+): Stats {
+  let before: Stats;
   try {
     before = lstatSync(absolute);
   } catch (error) {
@@ -101,35 +102,17 @@ function readStableFile(
       403,
     );
   }
-  if (before.size > maxBytes) {
+  if (maxBytes !== null && before.size > maxBytes) {
     throw new ResourceError(
       'resource-too-large',
       `资源超过 ${Math.floor(maxBytes / (1024 * 1024))} MB 限制：${label}`,
       413,
     );
   }
-  let bytes: Buffer;
-  try {
-    bytes = readFileSync(absolute);
-  } catch (error) {
-    throw new ResourceError(
-      'resource-unreadable',
-      `资源读取失败：${label}`,
-      403,
-      { cause: error },
-    );
-  }
-  let after: ReturnType<typeof lstatSync>;
-  try {
-    after = lstatSync(absolute);
-  } catch (error) {
-    throw new ResourceError(
-      'resource-changed',
-      `资源在读取期间发生变化：${label}`,
-      409,
-      { cause: error },
-    );
-  }
+  return before;
+}
+
+function assertUnchanged(before: Stats, after: Stats, label: string) {
   if (
     before.dev !== after.dev ||
     before.ino !== after.ino ||
@@ -142,6 +125,37 @@ function readStableFile(
       409,
     );
   }
+}
+
+function readStableFile(
+  absolute: string,
+  maxBytes: number,
+  label: string,
+): Buffer {
+  const before = checkResource(absolute, maxBytes, label);
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(absolute);
+  } catch (error) {
+    throw new ResourceError(
+      'resource-unreadable',
+      `资源读取失败：${label}`,
+      403,
+      { cause: error },
+    );
+  }
+  let after: Stats;
+  try {
+    after = lstatSync(absolute);
+  } catch (error) {
+    throw new ResourceError(
+      'resource-changed',
+      `资源在读取期间发生变化：${label}`,
+      409,
+      { cause: error },
+    );
+  }
+  assertUnchanged(before, after, label);
   return bytes;
 }
 
@@ -380,7 +394,7 @@ export class ProjectResourceService {
     }
   }
 
-  getHtmlPreviewUrl(input: HtmlPreviewInput): HtmlPreview {
+  async getHtmlPreviewUrl(input: HtmlPreviewInput): Promise<HtmlPreview> {
     const entry = this.projectService.resolveFileEntry(
       input.projectId,
       input.fileIdentity,
@@ -393,13 +407,21 @@ export class ProjectResourceService {
         415,
       );
     }
-    // Check the entry immediately so a successful response cannot point at a
-    // missing/unreadable file.
-    readStableFile(
-      entry.absolute,
-      MAX_HTML_RESOURCE_BYTES,
-      entry.entry.name,
-    );
+    checkResource(entry.absolute, null, entry.entry.name);
+    try {
+      // Windows access checks succeed even when another program holds an
+      // exclusive write lock. Verify an actual open before replacing the
+      // current frame. No report contents are loaded here.
+      const file = await open(entry.absolute, 'r');
+      await file.close();
+    } catch (error) {
+      throw new ResourceError(
+        'resource-unreadable',
+        `资源读取失败：${entry.entry.name}`,
+        403,
+        { cause: error },
+      );
+    }
     const handle = randomUUID().toLowerCase();
     this.previewHandles.set(handle, {
       handle,
@@ -448,9 +470,7 @@ export class ProjectResourceService {
    * URL path is still constrained to that project and never used as an
    * arbitrary absolute path.
    */
-  readHtmlPreviewRequest(
-    requestUrl: string,
-  ): { bytes: Uint8Array; mime: string } {
+  async readHtmlPreviewRequest(requestUrl: string, headOnly: boolean) {
     let parsed: URL;
     try {
       parsed = new URL(requestUrl);
@@ -543,15 +563,50 @@ export class ProjectResourceService {
       );
     }
     const label = path.relative(document.project.path, target);
-    const bytes = readStableFile(
-      target,
-      MAX_HTML_RESOURCE_BYTES,
-      label,
-    );
-    return {
-      bytes: new Uint8Array(bytes),
-      mime: mimeForPath(target),
-    };
+    const before = checkResource(target, null, label);
+    const metadata = { size: before.size, mime: mimeForPath(target) };
+    const file = await open(target, 'r').catch((cause) => {
+      throw new ResourceError(
+        'resource-unreadable',
+        `资源读取失败：${label}`,
+        403,
+        { cause },
+      );
+    });
+    try {
+      // Bind the stream to the checked file, including across the async open.
+      assertUnchanged(before, await file.stat(), label);
+      if (headOnly || !before.size) {
+        await file.close();
+        return { ...metadata, body: null };
+      }
+      let remaining = before.size;
+      const body = new ReadableStream<Uint8Array<ArrayBuffer>>({
+        async pull(controller) {
+          try {
+            // Read only when Chromium requests data, never past the original EOF.
+            const chunk = new Uint8Array(Math.min(256 * 1024, remaining));
+            const { bytesRead } = await file.read(chunk);
+            if (!bytesRead) throw new Error('Unexpected end of preview file');
+            remaining -= bytesRead;
+            if (!remaining) {
+              assertUnchanged(before, await file.stat(), label);
+              assertUnchanged(before, lstatSync(target), label);
+              await file.close();
+            }
+            controller.enqueue(chunk.subarray(0, bytesRead));
+            if (!remaining) controller.close();
+          } catch (error) {
+            await file.close();
+            throw error;
+          }
+        },
+        cancel: () => file.close(),
+      });
+      return { ...metadata, body };
+    } catch (error) {
+      await file.close();
+      throw error;
+    }
   }
 }
-

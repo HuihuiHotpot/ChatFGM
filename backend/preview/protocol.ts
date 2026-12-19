@@ -1,4 +1,4 @@
-import { protocol } from 'electron';
+import { BrowserWindow, protocol } from 'electron';
 import type { Logger } from '../platform/log';
 import { CHAT_ATTACHMENT_PREVIEW_SCHEME } from '../chat/attachment-preview';
 import {
@@ -79,20 +79,26 @@ export function registerPreviewProtocol(
       });
     }
     try {
-      const resource = resources.readHtmlPreviewRequest(request.url);
+      const resource = await resources.readHtmlPreviewRequest(
+        request.url,
+        request.method === 'HEAD',
+      );
       const headers = {
         'Content-Type': resource.mime,
-        'Content-Length': String(resource.bytes.byteLength),
+        'Content-Length': String(resource.size),
         ...PREVIEW_CORS_HEADERS,
       };
-      if (request.method === 'HEAD') {
-        return new Response(null, { status: 200, headers });
-      }
-      return new Response(resource.bytes as unknown as BodyInit, {
+      return new Response(resource.body, {
         status: 200,
         headers,
       });
     } catch (error) {
+      // Chromium fires iframe load even for an HTTP error page.
+      if (request.method === 'GET' && request.headers.get('sec-fetch-dest') === 'iframe') {
+        for (const window of BrowserWindow.getAllWindows()) {
+          if (!window.isDestroyed()) window.webContents.send('chatfgm:preview-event', request.url, true);
+        }
+      }
       if (error instanceof ResourceError) {
         logger.warn('html-preview-request-rejected', {
           code: error.code,

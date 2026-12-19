@@ -423,6 +423,13 @@ export const MIGRATIONS: readonly Migration[] = [
       database.exec('ALTER TABLE chat_conversations ADD COLUMN welcome_text TEXT');
     },
   },
+  {
+    version: 12,
+    name: 'chat-message-phase',
+    up(database) {
+      database.exec('ALTER TABLE chat_messages ADD COLUMN phase TEXT');
+    },
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS.reduce(
