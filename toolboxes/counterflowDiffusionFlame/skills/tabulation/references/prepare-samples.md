@@ -1,6 +1,6 @@
 # 01 准备制表样本
 
-按工况逐条处理 Stage B 原始剖面，在原空间网格上计算 `Yc` 和进度变量源项，并准备本次制表所需的其他字段。每条原始剖面生成一份样本，供 `02` 沿 `Z` 插值使用。
+按工况逐条处理 Stage B 原始剖面，在原空间网格上计算 `Yc`、进度变量源项 `omega_Yc` 和体积化学放热率 `Qdot`，并准备本次制表所需的其他字段。每条原始剖面生成一份样本，供 `02` 沿 `Z` 插值使用。
 
 ## Inputs
 
@@ -8,12 +8,24 @@
 - **反应机理**。使用与剖面配套的 `caseDict.mechanism.reactiveFile`。
 - **制表设置**。从 `caseDict.tabulation` 读取以下设置。
   - `progressVariableDefinition` 给出制表采用的 `Yc` 公式、物种名称和对应权重。
-  - `outputVariables` 给出要保存的物种质量分数及额外输出量的定义和单位。
+  - `outputVariables` 包含两项固定输出、物种范围和额外输出量的定义与单位。
   - `lookupAxes` 给出查表轴的顺序、定义和单位，用于确认各制表工况对应的轴值。
 
 ## Execution
 
 ### 1. 确定查表轴和输出量的取值方式
+
+**固定输出。** 工具自动计算 `omega_Yc` 和 `Qdot`，无需传入额外参数。瞬态着火和稳态延拓剖面须提供与机理物种顺序一致的 `wdot`。冻结火焰面的两项均为零。
+
+`Qdot` 沿用 OpenFOAM 的 `StandardChemistryModel::Qdot` 定义，放热为正、吸热为负。
+
+\[
+Q_{\mathrm{dot}}=-\sum_k \bar h^0_{f,k}(298.15\,\mathrm{K})\,\dot\omega_k
+\]
+
+标准摩尔生成焓的单位为 J/kmol，`wdot` 的单位为 kmol/(m³·s)。求和覆盖全部机理物种，与进度变量权重和输出物种范围无关。Ember 的 `q` 按局部温度下的物种焓计算，不能代替 `Qdot`。
+
+旧算例若已把同一定义的 `Qdot` 列入 `additionalVariables`，沿用内置计算，避免通过 `--field` 或派生脚本重复输出。定义不同时，先区分两个物理量，再为额外输出另取名称。
 
 从 `tabulation.lookupAxes` 读取 `Z` 和 `C` 之外的查表轴，从 `tabulation.outputVariables` 读取拟保存的物种质量分数和额外输出量。对照[原始剖面字段](profile-fields.md)，按物理定义、单位和取值位置确定数据来源。
 
@@ -54,7 +66,8 @@
 
 1. 检查工具退出码。运行成功后，到 `C-tabulation/01-prepared_samples/<case_name>/` 核对样本，确认清单中列出的每条剖面都有对应的 HDF5 文件。
 2. 抽查样本，确认 `source_profile` 指向对应的原始剖面，逐点数据沿用原网格顺序，输出字段和单位符合本次制表设置。
-3. 在各工况的 `case.md` 中补充 `Z` 和 `C` 之外各查表轴的取值、单位和来源。
+3. 核对 `omega_Yc`（`kg/(m^3*s)`）和 `Qdot`（`W/m^3`）与 `Z` 等长且数值有限。抽查反应剖面上的点，按上式复算放热率。有冻结样本时，检查两项是否均为零。
+4. 在各工况的 `case.md` 中补充 `Z` 和 `C` 之外各查表轴的取值、单位和来源。
 
 **预期交付**为各工况核对通过的 HDF5 样本和对应的 `case.md`。样本供后续制表使用，首先作为 `02` 沿 `Z` 插值的输入。
 
