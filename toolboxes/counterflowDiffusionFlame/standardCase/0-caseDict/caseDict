@@ -30,6 +30,7 @@ caseMeta
         normalizedProgressVariable    1;
         speciesProductionRate         kmol/(m^3*s);
         progressVariableSource        kg/(m^3*s);
+        Qdot                          W/m^3;   // Volumetric chemical heat release, positive for exothermic reactions.
     }
 }
 
@@ -172,6 +173,8 @@ tabulation
     outputVariables
     {
         progressVariableSource             true;   // Always true.
+        Qdot                               true;   // Always true.
+        // Derive OpenFOAM StandardChemistryModel::Qdot from all species as -sum_i(hf0_i(298.15 K) * wdot_i). Use zero for frozen flamelets.
         speciesMassFractions   ;   // all | an explicit species list
         additionalVariables    ;   // List of additional output identifiers inferred from user intent.
 
