@@ -93,7 +93,6 @@
 | `normalizedProgressVariable` | 归一化进度变量 |
 | `speciesProductionRate` | 按物质的量计的物种生成率 |
 | `progressVariableSource` | 按质量计的进度变量源项 |
-| `Qdot` | 单位体积化学放热率（W/m³） |
 
 ### `intent`
 
@@ -161,9 +160,9 @@
 
 #### 输出变量 `outputVariables`
 
-- `progressVariableSource` 和 `Qdot` 均固定填写 `true`。制表工具自动保存进度变量源项 `omega_Yc`（`kg/(m^3*s)`）和按 OpenFOAM 定义的体积化学放热率 `Qdot`（`W/m^3`）。冻结火焰面保留两项，值均为零。
+- `progressVariableSource` 固定填写 `true`。本工具箱在每个工况的制表结果中保存进度变量化学源项 `omega_Yc`，单位为 `kg/(m^3*s)`。FFM 松弛采用零反应机理，该字段保留，值为零。
 - `speciesMassFractions` 用 `all` 或明确的物种列表指定保存哪些物种的质量分数。
-- `additionalVariables` 只列额外输出量，内置的 `omega_Yc` 和 `Qdot` 无需重复登记。
+- `additionalVariables` 记录额外输出量的标识列表。
 - `definitions` 为 `additionalVariables` 中的每个标识记录一个同名条目。条目中的 `definition` 写明该输出量的物理定义。该量的单位未在 `caseMeta.units` 中约定时，用 `unit` 补充。
 
 #### 进度变量 `progressVariableDefinition`

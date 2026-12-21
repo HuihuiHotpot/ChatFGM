@@ -223,7 +223,7 @@ def error_metrics(z, reference, residual, spans, active_length):
 def variable_results(z, reference, lookup, units, names, spans, active_length):
     output = []
     for field, values in reference.items():
-        category = {"Y": "species", "omega_Yc": "sources", "Qdot": "sources"}.get(field, "other")
+        category = {"Y": "species", "omega_Yc": "sources"}.get(field, "other")
         for component in np.ndindex(values.shape[:-1]):
             label = field
             if field == "Y":
