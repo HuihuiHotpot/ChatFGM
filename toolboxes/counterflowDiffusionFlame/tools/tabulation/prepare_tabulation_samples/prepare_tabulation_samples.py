@@ -1,4 +1,4 @@
-"""按 Stage B 制表清单，逐工况准备原网格样本。"""
+"""按 Stage B 制表清单逐工况准备原网格样本，自动计算进度变量源项 omega_Yc 和体积化学放热率 Qdot。"""
 
 import argparse
 import json
@@ -59,7 +59,12 @@ def load_derive_function(path):
     return function
 
 
-def collect_fields(profile, step, gas, progress, species_indices, extra_fields):
+def formation_enthalpies(gas):
+    """按机理顺序取 298.15 K 标准摩尔生成焓 (J/kmol)，不改动派生脚本使用的气相状态。"""
+    return np.array([species.thermo.h(298.15) for species in gas.species()])
+
+
+def collect_fields(profile, step, gas, progress, species_indices, extra_fields, *, hf0=None):
     indices, weights = progress
     z, y = read_composition(profile, gas)
     molecular_weights = gas.molecular_weights
@@ -70,10 +75,18 @@ def collect_fields(profile, step, gas, progress, species_indices, extra_fields):
         if wdot.shape != y.shape:
             raise ValueError("wdot 与 Y 的形状不一致")
         omega_yc = (weights * molecular_weights[indices]) @ wdot[indices]
+        # OpenFOAM Qdot 使用全部物种。wdot 已是摩尔生成率，无需再乘摩尔质量。
+        if hf0 is None:
+            hf0 = formation_enthalpies(gas)
+        qdot = -np.sum(hf0[:, None] * wdot, axis=0)
     else:
         omega_yc = np.zeros_like(yc)
+        qdot = np.zeros_like(yc)
 
-    fields = {"Z": (z, "1"), "Yc": (yc, "kg/kg"), "omega_Yc": (omega_yc, "kg/(m^3*s)")}
+    fields = {
+        "Z": (z, "1"), "Yc": (yc, "kg/kg"),
+        "omega_Yc": (omega_yc, "kg/(m^3*s)"), "Qdot": (qdot, "W/m^3"),
+    }
     for name, (values, _) in fields.items():
         if not np.isfinite(values).all():
             raise ValueError(f"{name} 含非有限值")
@@ -126,6 +139,7 @@ def prepare_cases(case_root, cases, args, gas, derive):
     progress = ([gas.species_index(name) for name in args.progress_species], weights)
     output_species = gas.species_names if args.output_species == ["all"] else args.output_species
     species_indices = [gas.species_index(name) for name in output_species]
+    hf0 = formation_enthalpies(gas)
 
     output_root = case_root / "C-tabulation/01-prepared_samples"
     output_root.mkdir(parents=True, exist_ok=True)
@@ -148,7 +162,9 @@ def prepare_cases(case_root, cases, args, gas, derive):
                 relative_source = source.relative_to(case_root)
                 try:
                     with h5py.File(source, "r") as profile:
-                        fields = collect_fields(profile, step, gas, progress, species_indices, args.field)
+                        fields = collect_fields(
+                            profile, step, gas, progress, species_indices, args.field, hf0=hf0
+                        )
                         if derive is not None:
                             add_derived_fields(profile, case, gas, derive, fields, methods)
                     write_sample(staged / f"{step}__{source.name}", relative_source, fields, output_species)
@@ -165,6 +181,11 @@ def prepare_cases(case_root, cases, args, gas, derive):
                 for species, weight in zip(args.progress_species, args.progress_weights)
             )
             notes.append(f"- 配套反应机理 `{args.mechanism.as_posix()}`")
+            notes.extend([
+                "", "## 体积化学放热率", "",
+                "`Qdot`（W/m³）按 OpenFOAM 的定义计算。将全部物种在 298.15 K 的标准摩尔生成焓"
+                "与各自的净摩尔生成率 `wdot` 相乘，求和后取负。放热为正，吸热为负，冻结火焰面取零。",
+            ])
             if args.derive_script is not None:
                 notes.extend(["", "## 派生量计算方法", "", f"脚本 `{args.derive_script.as_posix()}`", ""])
                 notes.extend(f"- `{field}` {source}" for field, source in methods)
